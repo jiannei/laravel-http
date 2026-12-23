@@ -78,7 +78,7 @@ class Factory
 
         if (is_array($callback) && ! is_callable($callback)) {
             foreach ($callback as $url => $response) {
-                $this->stubUrl($url, $response);
+                $this->stubUrl((string) $url, $response);
             }
         } elseif (is_callable($callback)) {
             $this->stubCallbacks[] = $callback;
@@ -148,12 +148,10 @@ class Factory
      */
     private function assertions()
     {
-        if (class_exists(Assert::class)) {
-            return Assert::class;
-        }
-
-        if (class_exists('PHPUnit_Framework_Assert')) {
-            return 'PHPUnit_Framework_Assert';
+        foreach ([Assert::class, 'PHPUnit_Framework_Assert'] as $assert) {
+            if (class_exists($assert)) {
+                return $assert;
+            }
         }
 
         throw new LogicException('Install phpunit/phpunit to use HTTP client assertions.');

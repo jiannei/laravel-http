@@ -66,7 +66,7 @@ trait Macroable
      */
     public static function __callStatic($method, $parameters)
     {
-        return static::invokeMacro($method, $parameters, null);
+        return self::invokeMacro($method, $parameters, null);
     }
 
     /**
@@ -76,7 +76,7 @@ trait Macroable
      */
     public function __call($method, $parameters)
     {
-        return static::invokeMacro($method, $parameters, $this);
+        return self::invokeMacro($method, $parameters, $this);
     }
 
     /**

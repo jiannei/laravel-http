@@ -559,12 +559,13 @@ class PendingRequest
         return function ($handler) {
             return function ($request, $options) use ($handler) {
                 $promise = $handler($request, $options);
-                if ($this->factory === null) {
+                $factory = $this->factory;
+                if ($factory === null) {
                     return $promise;
                 }
 
-                return $promise->then(function ($response) use ($request, $options) {
-                    $this->factory->recordRequestResponsePair(
+                return $promise->then(function ($response) use ($factory, $request, $options) {
+                    $factory->recordRequestResponsePair(
                         (new Request($request))->withData($options['laravel_data'] ?? []),
                         new Response($response)
                     );

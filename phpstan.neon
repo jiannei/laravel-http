@@ -2,9 +2,13 @@ includes:
     - tools/vendor/larastan/larastan/extension.neon
 
 parameters:
+    # Use the host parser for Larastan's Laravel 13 sources. CI checks PHP 7.0 directly.
     level: 8
     paths:
         - src
-    phpVersion: 70000
+    # Prefer the project's HTTP stack over Larastan's transitive Guzzle dependency.
+    scanDirectories:
+        - vendor/guzzlehttp
+
     treatPhpDocTypesAsCertain: false
     tmpDir: .phpstan.cache

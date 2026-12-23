@@ -8,6 +8,7 @@
 namespace Jiannei\LaravelHttp\Support\Facades;
 
 use GuzzleHttp\Promise\PromiseInterface;
+use Illuminate\Container\Container;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Facade as IlluminateFacade;
 use Jiannei\LaravelHttp\Client\Factory;
@@ -82,7 +83,7 @@ class Http extends IlluminateFacade
         $result = parent::__callStatic($method, $args);
 
         if (in_array(strtolower($method), ['fake', 'fakesequence', 'stuburl'], true)
-            && static::$app && ! static::$app->isShared(static::getFacadeAccessor())) {
+            && static::$app instanceof Container && ! static::$app->isShared(static::getFacadeAccessor())) {
             // Share the transient factory, not the sequence returned by fakeSequence().
             static::swap(static::getFacadeRoot());
         }
