@@ -1,0 +1,51 @@
+{
+    "name": "jiannei/laravel-http",
+    "description": "Laravel 7 HTTP client for Laravel 5 and later.",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "jiannei"
+        }
+    ],
+    "require": {
+        "php": "^7.0 || ^8.0",
+        "ext-json": "*",
+        "guzzlehttp/guzzle": "^6.5.8 || ^7.5",
+        "guzzlehttp/promises": "^1.4 || ^2.0",
+        "guzzlehttp/psr7": "^1.9.1 || ^2.4",
+        "illuminate/support": ">=5.0 <14.0"
+    },
+    "require-dev": {
+        "illuminate/container": ">=5.0 <14.0",
+        "phpunit/phpunit": "^6.5 || ^7.5 || ^8.5 || ^9.6 || ^10.5 || ^11.5 || ^12.0 || ^13.0"
+    },
+    "suggest": {
+        "phpunit/phpunit": "Required for Http::assertSent() and other request assertions."
+    },
+    "autoload": {
+        "psr-4": {
+            "Jiannei\\LaravelHttp\\": "src"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Jiannei\\LaravelHttp\\Tests\\": "tests"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Jiannei\\LaravelHttp\\Providers\\LaravelServiceProvider"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "vendor/bin/phpunit",
+        "test-coverage": "vendor/bin/phpunit --coverage-text",
+        "test-coverage-html": "vendor/bin/phpunit --coverage-html coverage",
+        "style": "tools/vendor/bin/pint",
+        "analyse": "tools/vendor/bin/phpstan analyse"
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

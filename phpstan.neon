@@ -1,0 +1,10 @@
+includes:
+    - tools/vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: 8
+    paths:
+        - src
+    phpVersion: 70000
+    treatPhpDocTypesAsCertain: false
+    tmpDir: .phpstan.cache

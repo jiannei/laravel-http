@@ -1,0 +1,10 @@
+{
+    "preset": "laravel",
+    "exclude": ["tools"],
+    "rules": {
+        "nullable_type_declaration_for_default_null_value": false,
+        "php_unit_method_casing": false,
+        "trailing_comma_in_multiline": {"elements": ["arrays"]},
+        "void_return": false
+    }
+}
