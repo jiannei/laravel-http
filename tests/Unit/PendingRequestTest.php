@@ -3,6 +3,7 @@
 namespace Jiannei\LaravelHttp\Tests\Unit;
 
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\NetworkTimeoutException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\Create;
@@ -142,6 +143,23 @@ class PendingRequestTest extends TestCase
         } catch (ConnectionException $e) {
             $this->assertSame($error, $e->getPrevious());
             $this->assertCount(0, $handler);
+        }
+    }
+
+    public function testTimeoutBeforeResponseHeadersIsAConnectionFailure()
+    {
+        if (! class_exists(NetworkTimeoutException::class)) {
+            $this->markTestSkipped('Guzzle 8 distinguishes network and connection timeouts.');
+        }
+
+        $request = new PsrRequest('GET', 'https://api.test/');
+        $error = new NetworkTimeoutException('timeout', $request);
+
+        try {
+            (new PendingRequest)->send('GET', 'https://api.test/', ['handler' => new MockHandler([$error])]);
+            $this->fail('Expected a connection error.');
+        } catch (ConnectionException $e) {
+            $this->assertSame($error, $e->getPrevious());
         }
     }
 

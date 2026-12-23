@@ -12,6 +12,8 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Cookie\CookieJar;
 use GuzzleHttp\Cookie\CookieJarInterface;
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\NetworkException;
+use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\CachingStream;
@@ -369,10 +371,13 @@ class PendingRequest
             }
         };
 
-        if (isset($options['handler'])) {
+        // Guzzle 8 accepts a handler only when constructing the client.
+        $handler = $options['handler'] ?? null;
+        unset($options['handler']);
+        $stack = null;
+        if ($handler !== null) {
             // A nested redirect middleware would follow redirects outside our fake and recorder.
-            $handler = $options['handler'];
-            $options['handler'] = $this->configureStack(
+            $stack = $this->configureStack(
                 $handler instanceof HandlerStack ? clone $handler : HandlerStack::create($handler)
             );
         }
@@ -384,7 +389,7 @@ class PendingRequest
             unset($options['sink']);
         }
 
-        $response = Retry::run($this->tries, function ($attempt) use ($method, $url, $options, $streams) {
+        $response = Retry::run($this->tries, function ($attempt) use ($method, $url, $options, $streams, $stack) {
             if ($attempt > 1) {
                 foreach ($streams as $entry) {
                     $entry[0]->seek($entry[1]);
@@ -395,9 +400,15 @@ class PendingRequest
             $this->cookies = null;
 
             try {
-                $response = new Response($this->buildClient()->request($method, $url, $options));
-            } catch (ConnectException $e) {
-                throw new ConnectionException($e->getMessage(), 0, $e);
+                $client = $stack === null ? $this->buildClient() : $this->createClient($stack);
+                $response = new Response($client->request($method, $url, $options));
+            } catch (TransferException $e) {
+                // Guzzle 8 also reports timeouts before response headers as NetworkException.
+                if ($e instanceof ConnectException || $e instanceof NetworkException) {
+                    throw new ConnectionException($e->getMessage(), 0, $e);
+                }
+
+                throw $e;
             }
 
             $response->cookies = $this->cookies;
@@ -515,7 +526,12 @@ class PendingRequest
     /** @return Client */
     public function buildClient()
     {
-        return new Client(['handler' => $this->buildHandlerStack(), 'cookies' => true]);
+        return $this->createClient($this->buildHandlerStack());
+    }
+
+    private function createClient(HandlerStack $stack): Client
+    {
+        return new Client(['handler' => $stack, 'cookies' => true]);
     }
 
     /** @return HandlerStack */
@@ -541,7 +557,7 @@ class PendingRequest
     {
         return function ($handler) {
             return function ($request, $options) use ($handler) {
-                // Guzzle 6 and 7 reuse the original options when following a Location header.
+                // Guzzle reuses the original options when following a Location header.
                 if (! empty($options['__redirect_count'])
                     && in_array($request->getMethod(), ['GET', 'HEAD'], true)
                     && $request->getBody()->getSize() === 0) {
