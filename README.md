@@ -3,6 +3,15 @@
 <p align="center">在 Laravel 5 和 6 中使用 Laravel 7 的 HTTP 客户端。</p>
 
 <p align="center">
+  <a href="https://github.com/jiannei/laravel-http/actions/workflows/test.yml"><img src="https://github.com/jiannei/laravel-http/actions/workflows/test.yml/badge.svg" alt="测试状态"></a>
+  <a href="https://packagist.org/packages/jiannei/laravel-http"><img src="https://img.shields.io/packagist/v/jiannei/laravel-http" alt="最新稳定版"></a>
+  <a href="https://packagist.org/packages/jiannei/laravel-http"><img src="https://img.shields.io/packagist/dt/jiannei/laravel-http" alt="累计下载量"></a>
+  <a href="composer.json"><img src="https://img.shields.io/badge/PHP-7.x%20%7C%208.x-777BB4" alt="PHP 7.x 或 8.x"></a>
+  <a href="composer.json"><img src="https://img.shields.io/badge/Laravel-5.x--13.x-FF2D20" alt="Laravel 5.x–13.x"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可证"></a>
+</p>
+
+<p align="center">
   <a href="README.md">简体中文</a> | <a href="README-EN.md">English</a>
 </p>
 
