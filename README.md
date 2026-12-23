@@ -23,6 +23,8 @@
 composer require jiannei/laravel-http "^1.0"
 ```
 
+支持旧项目锁文件中的 Guzzle 6.5.8 和 `guzzlehttp/psr7` 1.9.0。这两个版本都有已知安全公告，请勿为了安装本包而降级依赖或关闭 Composer 的安全检查。
+
 ## 配置
 
 Laravel 5.5 及以上版本默认自动发现服务提供者，无需发布配置。

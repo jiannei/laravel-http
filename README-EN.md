@@ -23,6 +23,8 @@ Requires PHP 7.x or 8.x with the JSON extension and Laravel 5.0–13.
 composer require jiannei/laravel-http "^1.0"
 ```
 
+Existing projects can keep Guzzle 6.5.8 and `guzzlehttp/psr7` 1.9.0 in their lock files. Both versions have known security advisories. Do not downgrade dependencies or disable Composer's security checks to install this package.
+
 ## Configuration
 
 Laravel 5.5 and later discover the service provider by default. There is no configuration to publish.

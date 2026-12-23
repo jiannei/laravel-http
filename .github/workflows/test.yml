@@ -45,6 +45,12 @@ jobs:
         include:
           - { php: '7.0', laravel: '5.5', guzzle: '^6.5.8', composer: '2.2' }
           - { php: '7.1', laravel: '5.8', guzzle: '^6.5.8', composer: '2.2' }
+          # Keep the HTTP stack of an existing Laravel 5.8 lock file intact.
+          - php: '7.4'
+            laravel: '5.8'
+            guzzle: '6.5.8'
+            composer: '2.2'
+            http_pins: guzzlehttp/psr7:1.9.0 guzzlehttp/promises:1.5.2 psr/http-message:1.0.1
           - { php: '7.4', laravel: '6', guzzle: '^7.5', composer: '2.2' }
           - { php: '7.4', laravel: '7', guzzle: '^6.5.8', composer: '2.2' }
           - { php: '7.4', laravel: '7', guzzle: '^7.5', composer: '2.2' }
@@ -66,7 +72,7 @@ jobs:
           mkdir http-consumer
           composer --working-dir=http-consumer init --name=tests/http-consumer --no-interaction
           composer --working-dir=http-consumer config repositories.local path "$GITHUB_WORKSPACE"
-          composer --working-dir=http-consumer require 'jiannei/laravel-http:*@dev' 'laravel/framework:${{ matrix.laravel }}.*' 'guzzlehttp/guzzle:${{ matrix.guzzle }}' --no-update --no-interaction
+          composer --working-dir=http-consumer require 'jiannei/laravel-http:*@dev' 'laravel/framework:${{ matrix.laravel }}.*' 'guzzlehttp/guzzle:${{ matrix.guzzle }}' ${{ matrix.http_pins }} --no-update --no-interaction
           composer --working-dir=http-consumer update --no-dev --no-scripts --no-plugins --prefer-dist --no-interaction --no-progress
       - name: Set up a separate PHP for Pest on PHP 7.0 and 7.1
         if: matrix.php == '7.0' || matrix.php == '7.1'
@@ -76,6 +82,9 @@ jobs:
           extensions: curl, dom, mbstring, xml, xmlwriter
           coverage: none
           tools: composer:2.2
+      - name: Match the Pest runner to the consumer's locked HTTP dependencies
+        if: matrix.http_pins
+        run: composer require ${{ matrix.http_pins }} --no-update --no-interaction
       - run: composer update --with 'guzzlehttp/guzzle:${{ matrix.guzzle }}' --prefer-dist --no-interaction --no-progress
       - name: Test client, transport and framework with Pest
         env:
