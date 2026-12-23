@@ -1,0 +1,57 @@
+<h1 align="center">laravel-http</h1>
+
+<p align="center">Use Laravel 7’s HTTP client in Laravel 5 and 6.</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> | <a href="README-EN.md">English</a>
+</p>
+
+## Installation
+
+Requires PHP 7.x or 8.x with the JSON extension and Laravel 5.0–13.
+
+```shell
+composer require jiannei/laravel-http "^1.0"
+```
+
+## Configuration
+
+Laravel 5.5 and later discover the service provider by default. There is no configuration to publish.
+
+On Laravel 5.0–5.4 or with package discovery disabled, add `Jiannei\LaravelHttp\Providers\LaravelServiceProvider::class` to the `providers` array in `config/app.php`. If your application uses `bootstrap/providers.php`, add it to the array that file returns instead.
+
+## Usage
+
+Import the package’s `Http` facade and replace `https://api.example.test` with your API’s base URL.
+
+```php
+use Jiannei\LaravelHttp\Support\Facades\Http;
+
+$response = Http::get('https://api.example.test/users', ['page' => 1]);
+
+$status = $response->status();
+$users = $response->json();
+```
+
+By default, 4xx and 5xx responses do not throw exceptions. Use `$response->failed()` to check for an error or `$response->throw()` to raise an exception.
+
+## Examples
+
+**Create a user with a Bearer token.** By default, `post()` sends data as JSON.
+
+```php
+$user = Http::withToken($token)
+    ->post('https://api.example.test/users', ['name' => 'Ada'])
+    ->throw()
+    ->json();
+```
+
+**Simulate a retry in a PHPUnit test.** The first request returns 503. The retry succeeds after 100 milliseconds without accessing the network.
+
+```php
+Http::fakeSequence()->pushStatus(503)->push(['id' => 42, 'name' => 'Ada']);
+
+$user = Http::retry(2, 100)->get('https://api.example.test/users/42')->json();
+
+Http::assertSentCount(2);
+```
