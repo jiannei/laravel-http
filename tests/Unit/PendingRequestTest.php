@@ -2,6 +2,7 @@
 
 namespace Jiannei\LaravelHttp\Tests\Unit;
 
+
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\NetworkTimeoutException;
 use GuzzleHttp\Handler\MockHandler;
@@ -17,419 +18,371 @@ use Jiannei\LaravelHttp\Client\Request;
 use Jiannei\LaravelHttp\Client\RequestException;
 use Jiannei\LaravelHttp\Client\Response;
 use LogicException;
-use PHPUnit\Framework\TestCase;
 
-class PendingRequestTest extends TestCase
-{
-    public function testOptionsOverrideScalarsAndReplaceHeadersCaseInsensitively()
-    {
-        $options = (new PendingRequest)->timeout(2)->withToken('old')
-            ->withHeaders(['X-List' => ['one', 'two'], 'X-Keep' => 'yes'])
-            ->withOptions(['timeout' => 5, 'verify' => false, 'http_errors' => false])
-            ->withDigestAuth('alice', 'pass')
-            ->mergeOptions([
-                'headers' => ['authorization' => 'Bearer new', 'X-List' => ['three']],
-                'auth' => ['new', 'secret'],
-                'verify' => true,
-            ]);
-
-        $this->assertSame(5, $options['timeout']);
-        $this->assertTrue($options['verify']);
-        $this->assertFalse($options['http_errors']);
-        $this->assertSame(['new', 'secret'], $options['auth']);
-        $this->assertCount(3, $options['headers']);
-        $this->assertSame('Bearer new', $options['headers']['authorization']);
-        $this->assertSame(['three'], $options['headers']['X-List']);
-        $this->assertSame('yes', $options['headers']['X-Keep']);
-    }
-
-    public function testOnlyTheLastAuthenticationMethodIsSent()
-    {
-        $factory = new Factory;
-        $factory->fake();
-        $factory->withBasicAuth('old', 'secret')->withToken('new')->get('https://api.test/token');
-        $factory->withDigestAuth('old', 'secret')->withToken('new')->get('https://api.test/token');
-        $factory->withToken('old')->withBasicAuth('user', 'pass')->get('https://api.test/basic');
-
-        $records = $factory->recorded()->all();
-        $this->assertSame(['Bearer new'], $records[0][0]->header('Authorization'));
-        $this->assertSame(['Bearer new'], $records[1][0]->header('Authorization'));
-        $this->assertSame(['Basic '.base64_encode('user:pass')], $records[2][0]->header('Authorization'));
-
-        $options = (new PendingRequest)->withToken('old')->withDigestAuth('user', 'pass')->mergeOptions();
-        $this->assertArrayNotHasKey('Authorization', $options['headers'] ?? []);
-        $this->assertSame(['user', 'pass', 'digest'], $options['auth']);
-        $this->assertArrayNotHasKey('auth', (new PendingRequest)->withDigestAuth('old', 'secret')->withToken('new')->mergeOptions());
-    }
-
-    public function testHeaderNamesAreCaseInsensitiveWithinOneCall()
-    {
-        $factory = new Factory;
-        $factory->fake();
-        $factory->withHeaders([
-            'Authorization' => 'old', 'authorization' => 'new',
-            'x-list' => 'old', 'X-List' => ['one', 'two'],
-        ])->get('https://api.test');
-
-        $request = $factory->recorded()->first()[0];
-        $this->assertSame(['new'], $request->header('Authorization'));
-        $this->assertSame(['one', 'two'], $request->header('X-List'));
-    }
-
-    public function testNestedDataMergesMapsAndReplacesListsWithoutLeavingOldEntries()
-    {
-        $defaults = ['meta' => ['tenant' => 42, 'region' => 'us', 'ids' => [1, 2], 'tags' => ['old']]];
-        $data = ['meta' => ['region' => 'eu', 'ids' => [3], 'tags' => []]];
-        $expected = ['meta' => ['tenant' => 42, 'region' => 'eu', 'ids' => [3], 'tags' => []]];
-        $factory = new Factory;
-        $factory->fake();
-        $factory->withOptions(['json' => $defaults])->post('https://api.test/json', $data);
-        $factory->withOptions(['form_params' => $defaults])->asForm()->post('https://api.test/form', $data);
-        $factory->withOptions(['query' => $defaults])->get('https://api.test/query', $data);
-        $factory->withOptions(['json' => $defaults])->post('https://api.test/defaults');
-
-        $records = $factory->recorded()->all();
-        $this->assertSame($expected, json_decode($records[0][0]->body(), true));
-        $this->assertSame(http_build_query($expected), $records[1][0]->body());
-        $this->assertSame('https://api.test/query?'.http_build_query($expected), $records[2][0]->url());
-        $this->assertSame($defaults, $records[3][0]->data());
-    }
-
-    public function testBeforeSendingRunsOncePerAttemptAndRetriesCountTheFirstRequest()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()->pushStatus(429)->pushStatus(503)->push(['ok' => true]);
-        $calls = [];
-        $response = $factory->beforeSending(function (Request $request) use (&$calls) {
-            $calls[] = $request->data();
-        })->retry(3)->get('https://api.test/users?user%5Bid%5D=5#not-query');
-
-        $this->assertSame(array_fill(0, 3, ['user' => ['id' => '5']]), $calls);
-        $this->assertTrue($response['ok']);
-        $factory->assertSentCount(3);
-        $factory->assertSequencesAreEmpty();
-    }
-
-    public function testHttpExceptionsAreOptInUnlessRetrying()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()->pushStatus(404)->pushStatus(500)->push('unavailable', 503);
-        $missing = $factory->get('https://api.test/missing');
-        $this->assertTrue($missing->clientError());
-        $this->assertFalse($missing->serverError());
-        $this->assertTrue($missing->failed());
-
-        try {
-            $factory->retry(2)->get('https://api.test/down');
-            $this->fail('Expected the last response to be thrown.');
-        } catch (RequestException $e) {
-            $this->assertSame(503, $e->getCode());
-            $this->assertSame('unavailable', $e->response->body());
-        }
-
-        $this->expectException(RequestException::class);
-        $missing->throw();
-    }
-
-    public function testConnectionFailurePreservesPreviousExceptionAfterRetries()
-    {
-        $request = new PsrRequest('GET', 'https://api.test/');
-        $error = new ConnectException('unreachable', $request);
-        $handler = new MockHandler([$error, $error]);
-
-        try {
-            (new PendingRequest)->withOptions(['handler' => $handler])->retry(2)->get('https://api.test/');
-            $this->fail('Expected a connection error.');
-        } catch (ConnectionException $e) {
-            $this->assertSame($error, $e->getPrevious());
-            $this->assertCount(0, $handler);
-        }
-    }
-
-    public function testTimeoutBeforeResponseHeadersIsAConnectionFailure()
-    {
-        if (! class_exists(NetworkTimeoutException::class)) {
-            $this->markTestSkipped('Guzzle 8 distinguishes network and connection timeouts.');
-        }
-
-        $request = new PsrRequest('GET', 'https://api.test/');
-        $error = new NetworkTimeoutException('timeout', $request);
-
-        try {
-            (new PendingRequest)->send('GET', 'https://api.test/', ['handler' => new MockHandler([$error])]);
-            $this->fail('Expected a connection error.');
-        } catch (ConnectionException $e) {
-            $this->assertSame($error, $e->getPrevious());
-        }
-    }
-
-    public function testFirstMatchingFakeDoesNotConsumeFallbackSequence()
-    {
-        $factory = new Factory;
-        $fallback = $factory->sequence()->pushStatus(418);
-        $factory->fake(['api.test/users' => [], '*' => $fallback]);
-
-        $this->assertSame([], $factory->get('https://api.test/users')->json());
-        $this->assertFalse($fallback->isEmpty());
-        $this->assertSame(418, $factory->get('https://api.test/other')->status());
-        $factory->assertSequencesAreEmpty();
-    }
-
-    public function testUnmatchedFakeReachesTheConfiguredTransportAndIsRecorded()
-    {
-        $factory = new Factory;
-        $factory->fake(['other.test/*' => Factory::response('stub')]);
-        $handler = new MockHandler([new PsrResponse(202, ['X-Trace' => 'a'], 'transport')]);
-        $stats = null;
-        $response = $factory->baseUrl('https://api.test/v1/')->withOptions([
-            'handler' => $handler,
-            'on_stats' => function ($value) use (&$stats) {
-                $stats = $value;
-            },
-        ])->withMiddleware(function ($next) {
-            return function ($request, $options) use ($next) {
-                return $next($request->withHeader('X-Transport', 'yes'), $options);
-            };
-        })->patch('/users', ['active' => false]);
-
-        $this->assertSame('transport', $response->body());
-        $this->assertSame('a', $response->header('x-trace'));
-        $this->assertSame($stats, $response->transferStats);
-        $this->assertSame('https://api.test/v1/users', (string) $response->effectiveUri());
-        $this->assertSame('yes', $handler->getLastRequest()->getHeaderLine('X-Transport'));
-        $this->assertSame('{"active":false}', (string) $handler->getLastRequest()->getBody());
-        $factory->assertSent(function (Request $request, Response $response) {
-            return $request->method() === 'PATCH' && $response->status() === 202;
-        });
-    }
-
-    public function testRedirectsOnAnExistingStackStillPassThroughFakesAndRecording()
-    {
-        $handler = new MockHandler([
-            new PsrResponse(302, ['Location' => '/next?page=2']),
-            new PsrResponse(200, [], 'transport'),
+it('overrides scalar options and replaces headers case-insensitively', function () {
+    $options = (new PendingRequest)->timeout(2)->withToken('old')
+        ->withHeaders(['X-List' => ['one', 'two'], 'X-Keep' => 'yes'])
+        ->withOptions(['timeout' => 5, 'verify' => false, 'http_errors' => false])
+        ->withDigestAuth('alice', 'pass')
+        ->mergeOptions([
+            'headers' => ['authorization' => 'Bearer new', 'X-List' => ['three']],
+            'auth' => ['new', 'secret'],
+            'verify' => true,
         ]);
-        $stack = HandlerStack::create($handler);
-        $factory = new Factory;
-        $factory->fake(['api.test/next*' => Factory::response('fake')]);
-        $seen = [];
-        $response = $factory->withOptions(['handler' => $stack])
-            ->beforeSending(function (Request $request) use (&$seen) {
-                $seen[] = $request->data();
-            })->get('https://api.test/start', ['page' => 1]);
 
-        $this->assertSame('fake', $response->body());
-        $this->assertSame([['page' => 1], ['page' => '2']], $seen);
-        $this->assertSame(['page' => '2'], $factory->recorded()->last()[0]->data());
-        $factory->assertSentCount(2);
-        $this->assertCount(1, $handler);
+    expect($options['timeout'])->toBe(5)
+        ->and($options['verify'])->toBeTrue()
+        ->and($options['http_errors'])->toBeFalse()
+        ->and($options['auth'])->toBe(['new', 'secret'])
+        ->and($options['headers'])->toHaveCount(3)
+        ->and($options['headers']['authorization'])->toBe('Bearer new')
+        ->and($options['headers']['X-List'])->toBe(['three'])
+        ->and($options['headers']['X-Keep'])->toBe('yes');
+});
 
-        $other = (new PendingRequest)->withOptions(['handler' => $stack])->get('https://api.test/next');
-        $this->assertSame('transport', $other->body());
-        $factory->assertSentCount(2);
-    }
+it('sends only the last authentication method', function (PendingRequest $client, string $expected) {
+    $client->get('https://api.test');
 
-    public function testRedirectDataFollowsTheNewMethodWithoutLosingPreservedBodies()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence('api.test/s*')->push('', 307, ['Location' => '/same'])
-            ->push('', 302, ['Location' => '/list?sort=asc']);
-        $factory->stubUrl('api.test/list*', function (Request $request, array $options) {
-            return Factory::response([$request->data(), $options['laravel_data']]);
+    $request = $this->factory->recorded()->first()[0];
+    expect($request->header('Authorization'))->toBe([$expected]);
+})->with([
+    'basic to bearer' => [
+        fn () => $this->factory->fake()->withBasicAuth('old', 'secret')->withToken('new'),
+        'Bearer new',
+    ],
+    'digest to bearer' => [
+        fn () => $this->factory->fake()->withDigestAuth('old', 'secret')->withToken('new'),
+        'Bearer new',
+    ],
+    'bearer to basic' => [
+        fn () => $this->factory->fake()->withToken('old')->withBasicAuth('user', 'pass'),
+        'Basic '.base64_encode('user:pass'),
+    ],
+]);
+
+it('clears stale credentials when switching between digest and bearer authentication', function () {
+    $client = (new PendingRequest)->withToken('old')->withDigestAuth('user', 'pass');
+    $options = $client->mergeOptions();
+
+    expect($options['headers'] ?? [])->not->toHaveKey('Authorization')
+        ->and($options['auth'])->toBe(['user', 'pass', 'digest'])
+        ->and($client->withToken('new')->mergeOptions())->not->toHaveKey('auth');
+});
+
+it('treats header names case-insensitively within a single call', function () {
+    $this->factory->fake()->withHeaders([
+        'Authorization' => 'old', 'authorization' => 'new',
+        'x-list' => 'old', 'X-List' => ['one', 'two'],
+    ])->get('https://api.test');
+
+    $request = $this->factory->recorded()->first()[0];
+    expect($request->header('Authorization'))->toBe(['new'])
+        ->and($request->header('X-List'))->toBe(['one', 'two']);
+});
+
+it('merges nested maps but replaces lists without leaving old entries', function () {
+    $defaults = ['meta' => ['tenant' => 42, 'region' => 'us', 'ids' => [1, 2], 'tags' => ['old']]];
+    $data = ['meta' => ['region' => 'eu', 'ids' => [3], 'tags' => []]];
+    $expected = ['meta' => ['tenant' => 42, 'region' => 'eu', 'ids' => [3], 'tags' => []]];
+
+    $this->factory->fake();
+    $this->factory->withOptions(['json' => $defaults])->post('https://api.test/json', $data);
+    $this->factory->withOptions(['form_params' => $defaults])->asForm()->post('https://api.test/form', $data);
+    $this->factory->withOptions(['query' => $defaults])->get('https://api.test/query', $data);
+    $this->factory->withOptions(['json' => $defaults])->post('https://api.test/defaults');
+
+    [[$json], [$form], [$query], [$unchanged]] = $this->factory->recorded()->all();
+    expect(json_decode($json->body(), true))->toBe($expected)
+        ->and($form->body())->toBe(http_build_query($expected))
+        ->and($query->url())->toBe('https://api.test/query?'.http_build_query($expected))
+        ->and($unchanged->data())->toBe($defaults);
+});
+
+it('runs beforeSending once per attempt including the initial request', function () {
+    $this->factory->fakeSequence()->pushStatus(429)->pushStatus(503)->push(['ok' => true]);
+    $calls = [];
+    $response = $this->factory->beforeSending(function (Request $request) use (&$calls) {
+        $calls[] = $request->data();
+    })->retry(3)->get('https://api.test/users?user%5Bid%5D=5#not-query');
+
+    expect($calls)->toBe(array_fill(0, 3, ['user' => ['id' => '5']]))
+        ->and($response['ok'])->toBeTrue();
+    $this->factory->assertSentCount(3);
+    $this->factory->assertSequencesAreEmpty();
+});
+
+it('returns HTTP errors until explicitly asked to throw', function () {
+    $this->factory->fakeSequence()->pushStatus(404);
+    $missing = $this->factory->get('https://api.test/missing');
+
+    expect($missing->clientError())->toBeTrue()
+        ->and($missing->serverError())->toBeFalse()
+        ->and($missing->failed())->toBeTrue()
+        ->and(fn () => $missing->throw())->toThrow(RequestException::class);
+});
+
+it('throws the last failed response after exhausting retries', function () {
+    $this->factory->fakeSequence()->pushStatus(500)->push('unavailable', 503);
+
+    expect(fn () => $this->factory->retry(2)->get('https://api.test/down'))
+        ->toThrow(function (RequestException $exception) {
+            expect($exception->getCode())->toBe(503)
+                ->and($exception->response->body())->toBe('unavailable');
         });
-        $response = $factory->post('https://api.test/start', ['item' => 42]);
-        $records = $factory->recorded()->all();
-        $this->assertSame('POST', $records[1][0]->method());
-        $this->assertSame(['item' => 42], $records[1][0]->data());
-        $this->assertSame('GET', $records[2][0]->method());
-        $this->assertSame(['sort' => 'asc'], $records[2][0]->data());
-        $this->assertSame([['sort' => 'asc'], ['sort' => 'asc']], $response->json());
+    $this->factory->assertSentCount(2);
+});
+
+it('preserves the last transport exception after retrying a connection failure', function () {
+    $request = new PsrRequest('GET', 'https://api.test/');
+    $error = new ConnectException('unreachable', $request);
+    $handler = new MockHandler([new ConnectException('timeout', $request), $error]);
+    $client = (new PendingRequest)->withOptions(['handler' => $handler])->retry(2);
+
+    expect(fn () => $client->get('https://api.test/'))
+        ->toThrow(fn (ConnectionException $exception) => expect($exception->getPrevious())->toBe($error));
+    expect($handler)->toHaveCount(0);
+});
+
+it('treats timeouts before receiving response headers as connection failures', function () {
+    $error = new NetworkTimeoutException('timeout', new PsrRequest('GET', 'https://api.test/'));
+    $options = ['handler' => new MockHandler([$error])];
+
+    expect(fn () => (new PendingRequest)->send('GET', 'https://api.test/', $options))
+        ->toThrow(fn (ConnectionException $exception) => expect($exception->getPrevious())->toBe($error));
+})->skip(! class_exists(NetworkTimeoutException::class), 'Guzzle 8 distinguishes network and connection timeouts.');
+
+it('stops at the first matching fake without consuming the fallback sequence', function () {
+    $fallback = $this->factory->sequence()->pushStatus(418);
+    $this->factory->fake(['api.test/users' => [], '*' => $fallback]);
+
+    expect($this->factory->get('https://api.test/users')->json())->toBe([])
+        ->and($fallback->isEmpty())->toBeFalse()
+        ->and($this->factory->get('https://api.test/other')->status())->toBe(418);
+    $this->factory->assertSequencesAreEmpty();
+});
+
+it('records unmatched fakes sent through the configured transport and middleware', function () {
+    $this->factory->fake(['other.test/*' => Factory::response('stub')]);
+    $handler = new MockHandler([new PsrResponse(202, ['X-Trace' => 'a'], 'transport')]);
+    $stats = null;
+    $response = $this->factory->baseUrl('https://api.test/v1/')->withOptions([
+        'handler' => $handler,
+        'on_stats' => function ($value) use (&$stats) {
+            $stats = $value;
+        },
+    ])->withMiddleware(fn ($next) => fn ($request, $options) => $next(
+        $request->withHeader('X-Transport', 'yes'), $options
+    ))->patch('/users', ['active' => false]);
+
+    expect($response->body())->toBe('transport')
+        ->and($response->header('x-trace'))->toBe('a')
+        ->and($response->transferStats)->toBe($stats)
+        ->and((string) $response->effectiveUri())->toBe('https://api.test/v1/users')
+        ->and($handler->getLastRequest()->getHeaderLine('X-Transport'))->toBe('yes')
+        ->and((string) $handler->getLastRequest()->getBody())->toBe('{"active":false}');
+    $this->factory->assertSent(fn (Request $request, Response $response) => $request->method() === 'PATCH'
+        && $response->status() === 202);
+});
+
+it('fakes and records redirects without modifying the supplied handler stack', function () {
+    $handler = new MockHandler([
+        new PsrResponse(302, ['Location' => '/next?page=2']),
+        new PsrResponse(200, [], 'transport'),
+    ]);
+    $stack = HandlerStack::create($handler);
+    $this->factory->fake(['api.test/next*' => Factory::response('fake')]);
+    $seen = [];
+    $response = $this->factory->withOptions(['handler' => $stack])
+        ->beforeSending(function (Request $request) use (&$seen) {
+            $seen[] = $request->data();
+        })->get('https://api.test/start', ['page' => 1]);
+
+    expect($response->body())->toBe('fake')
+        ->and($seen)->toBe([['page' => 1], ['page' => '2']])
+        ->and($this->factory->recorded()->last()[0]->data())->toBe(['page' => '2'])
+        ->and($handler)->toHaveCount(1);
+    $this->factory->assertSentCount(2);
+
+    $other = (new PendingRequest)->withOptions(['handler' => $stack])->get('https://api.test/next');
+    expect($other->body())->toBe('transport');
+    $this->factory->assertSentCount(2);
+});
+
+it('preserves POST data across a 307 and switches to query data after a 302', function () {
+    $this->factory->fakeSequence('api.test/s*')->push('', 307, ['Location' => '/same'])
+        ->push('', 302, ['Location' => '/list?sort=asc']);
+    $this->factory->stubUrl('api.test/list*', fn (Request $request, array $options) => Factory::response([
+        $request->data(), $options['laravel_data'],
+    ]));
+
+    $response = $this->factory->post('https://api.test/start', ['item' => 42]);
+    [, [$preserved], [$redirected]] = $this->factory->recorded()->all();
+    expect($preserved->method())->toBe('POST')
+        ->and($preserved->data())->toBe(['item' => 42])
+        ->and($redirected->method())->toBe('GET')
+        ->and($redirected->data())->toBe(['sort' => 'asc'])
+        ->and($response->json())->toBe([['sort' => 'asc'], ['sort' => 'asc']]);
+});
+
+it('does not replace a preserved GET body with the redirect query', function () {
+    $this->factory->fakeSequence()->push('', 307, ['Location' => '/next?other=1'])->pushStatus(200);
+    $this->factory->send('GET', 'https://api.test/start', ['json' => ['id' => 42]]);
+
+    $request = $this->factory->recorded()->last()[0];
+    expect($request->body())->toBe('{"id":42}')
+        ->and($request->data())->toBe(['id' => 42]);
+});
+
+it('writes only the final download to the sink on retry', function ($sink) {
+    $this->factory->fakeSequence()->push('long failure message', 503)->push('ok');
+    $stream = Utils::streamFor($sink);
+
+    try {
+        $response = $this->factory->sink($sink)->retry(2)->get('https://api.test/download');
+
+        expect($response->body())->toBe('ok')
+            ->and($stream->getContents())->toBe('ok');
+        $this->factory->assertSentCount(2);
+    } finally {
+        $stream->close();
     }
+})->with([
+    'PHP resource' => [fn () => fopen('php://temp', 'w+')],
+    'PSR-7 stream' => [fn () => Utils::streamFor('')],
+]);
 
-    public function testRedirectWithAPreservedGetBodyDoesNotReplaceItWithQueryData()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()->push('', 307, ['Location' => '/next?other=1'])->pushStatus(200);
-        $factory->send('GET', 'https://api.test/start', ['json' => ['id' => 42]]);
+it('writes the last error body to the sink even when retries are exhausted', function () {
+    $this->factory->fakeSequence()->push('first failure', 503)->push('last', 500);
+    $sink = fopen('php://temp', 'w+');
 
-        $request = $factory->recorded()->last()[0];
-        $this->assertSame('{"id":42}', $request->body());
-        $this->assertSame(['id' => 42], $request->data());
+    try {
+        expect(fn () => $this->factory->retry(2)->sink($sink)->get('https://api.test/download'))
+            ->toThrow(fn (RequestException $exception) => expect($exception->response->body())->toBe('last'));
+        expect(stream_get_contents($sink))->toBe('last');
+    } finally {
+        fclose($sink);
     }
+});
 
-    public function testRetriedDownloadsWriteOnlyTheFinalResponseToTheSink()
+it('does not read streams for assertions or reuse them on the next request', function () {
+    $stream = uploadStream("\x00hello");
+    $client = $this->factory->fake()->withBody($stream, 'application/octet-stream');
+    $client->put('https://api.test/one');
+    $client->put('https://api.test/two');
+
+    [[$first], [$second]] = $this->factory->recorded()->all();
+    expect($first->data())->toBe([])
+        ->and(ftell($stream))->toBe(0)
+        ->and($first->body())->toBe("\x00hello")
+        ->and($second->body())->toBe('');
+});
+
+it('replays a seekable body after the transport consumes it', function () {
+    $client = (new PendingRequest)->withBody(uploadStream('bytes'), 'application/octet-stream');
+
+    expect(uploadAttempts($client))->toBe(['bytes', 'bytes']);
+});
+
+it('replays multipart streams on retry', function () {
+    $client = (new PendingRequest)->attach('doc', uploadStream('document contents'), 'data.txt');
+
+    expect(uploadAttempts($client))->toHaveCount(2)->each->toContain('document contents');
+});
+
+it('preserves empty files and the string zero without reusing attachments', function () {
+    $client = $this->factory->fake()->asJson()->attach('doc', '', 'empty.txt')->attach('digit', '0', 'zero.txt');
+    $client->post('https://api.test/upload');
+    $client->post('https://api.test/next', ['field' => 'text']);
+
+    [[$upload], [$next]] = $this->factory->recorded()->all();
+    expect($upload->hasFile('doc', '', 'empty.txt'))->toBeTrue()
+        ->and($upload->hasFile('digit', '0', 'zero.txt'))->toBeTrue()
+        ->and($next->hasFile('doc'))->toBeFalse();
+});
+
+it('keeps factory, pending request and response macros separate', function () {
+    Factory::mixin(new class
     {
-        foreach ([fopen('php://temp', 'w+'), Utils::streamFor('')] as $sink) {
-            $factory = new Factory;
-            $factory->fakeSequence()->push('long failure message', 503)->push('ok');
-            $response = $factory->sink($sink)->retry(2)->get('https://api.test/download');
-
-            $this->assertSame('ok', $response->body());
-            $this->assertSame('ok', is_resource($sink) ? stream_get_contents($sink) : $sink->getContents());
-            $factory->assertSentCount(2);
-        }
-    }
-
-    public function testExhaustedRetriesStillWriteTheLastErrorBody()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()->push('first failure', 503)->push('last', 500);
-        $sink = fopen('php://temp', 'w+');
-        try {
-            $factory->retry(2)->sink($sink)->get('https://api.test/download');
-            $this->fail('Expected the last response to be thrown.');
-        } catch (RequestException $e) {
-            $this->assertSame('last', $e->response->body());
-            $this->assertSame('last', stream_get_contents($sink));
-        }
-    }
-
-    public function testStreamIsNotReadForAssertionsAndIsClearedAfterSending()
-    {
-        $stream = fopen('php://temp', 'w+');
-        fwrite($stream, "\x00hello");
-        rewind($stream);
-        $factory = new Factory;
-        $factory->fake();
-        $client = $factory->withBody($stream, 'application/octet-stream');
-        $client->put('https://api.test/one');
-        $client->put('https://api.test/two');
-
-        $records = $factory->recorded()->all();
-        $this->assertSame([], $records[0][0]->data());
-        $this->assertSame(0, ftell($stream));
-        $this->assertSame("\x00hello", $records[0][0]->body());
-        $this->assertSame('', $records[1][0]->body());
-    }
-
-    public function testSeekableBodiesCanBeReplayedAfterTheTransportConsumesThem()
-    {
-        $stream = fopen('php://temp', 'w+');
-        fwrite($stream, 'bytes');
-        rewind($stream);
-        $sent = [];
-        $transport = function ($request) use (&$sent) {
-            $sent[] = $request->getBody()->getContents();
-
-            return Create::promiseFor(new PsrResponse(count($sent) === 1 ? 503 : 200));
-        };
-
-        (new PendingRequest)->withOptions(['handler' => $transport])->retry(2)
-            ->withBody($stream, 'application/octet-stream')->post('https://api.test/upload');
-
-        $this->assertSame(['bytes', 'bytes'], $sent);
-    }
-
-    public function testMultipartStreamsAreReplayedOnRetry()
-    {
-        $stream = fopen('php://temp', 'w+');
-        fwrite($stream, 'document contents');
-        rewind($stream);
-        $sent = [];
-        $transport = function ($request) use (&$sent) {
-            $sent[] = $request->getBody()->getContents();
-
-            return Create::promiseFor(new PsrResponse(count($sent) === 1 ? 503 : 200));
-        };
-
-        (new PendingRequest)->withOptions(['handler' => $transport])->retry(2)
-            ->attach('doc', $stream, 'data.txt')->post('https://api.test/upload');
-
-        $this->assertCount(2, $sent);
-        foreach ($sent as $body) {
-            $this->assertNotFalse(strpos($body, 'document contents'));
-        }
-    }
-
-    public function testMultipartPreservesEmptyFilesAndDoesNotReuseAttachments()
-    {
-        $factory = new Factory;
-        $factory->fake();
-        $client = $factory->asJson()->attach('doc', '', 'empty.txt')->attach('digit', '0', 'zero.txt');
-        $client->post('https://api.test/upload');
-        $client->post('https://api.test/next', ['field' => 'text']);
-
-        $records = $factory->recorded()->all();
-        $this->assertTrue($records[0][0]->hasFile('doc', '', 'empty.txt'));
-        $this->assertTrue($records[0][0]->hasFile('digit', '0', 'zero.txt'));
-        $this->assertFalse($records[1][0]->hasFile('doc'));
-    }
-
-    public function testFactoryPendingRequestAndResponseMacrosDoNotShareState()
-    {
-        Factory::mixin(new class
+        protected function testApi()
         {
-            protected function testApi()
-            {
-                return function () {
-                    return $this->baseUrl('https://api.test')->withToken('macro');
-                };
-            }
-        });
-        PendingRequest::macro('testHeaders', function () {
-            return $this->acceptJson();
-        });
-        Response::macro('testStatus', function () {
-            return $this->status();
-        });
+            return fn () => $this->baseUrl('https://api.test')->withToken('macro');
+        }
+    });
+    PendingRequest::macro('testHeaders', fn () => $this->acceptJson());
+    Response::macro('testStatus', fn () => $this->status());
 
-        $factory = new Factory;
-        $factory->fake();
-        $response = $factory->testApi()->testHeaders()->get('/one');
-        $factory->get('https://api.test/two');
-        $this->assertSame(200, $response->testStatus());
-        $this->assertFalse(Response::hasMacro('testApi'));
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'https://api.test/one'
-                && $request->hasHeader('authorization', 'Bearer macro')
-                && $request->hasHeader('Accept', 'application/json');
-        });
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'https://api.test/two' && ! $request->hasHeader('Authorization');
-        });
-    }
+    $this->factory->fake();
+    $response = $this->factory->testApi()->testHeaders()->get('/one');
+    $this->factory->get('https://api.test/two');
 
-    public function testStaticMacroAndMixinWithoutReplacement()
+    expect($response->testStatus())->toBe(200)
+        ->and(Response::hasMacro('testApi'))->toBeFalse();
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'https://api.test/one'
+        && $request->hasHeader('authorization', 'Bearer macro')
+        && $request->hasHeader('Accept', 'application/json'));
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'https://api.test/two'
+        && ! $request->hasHeader('Authorization'));
+});
+
+it('preserves static and instance macros when mixin replacement is disabled', function () {
+    Factory::macro('testStatic', static fn () => 'first');
+    Factory::mixin(new class
     {
-        Factory::macro('testStatic', static function () {
-            return 'first';
-        });
-        Factory::mixin(new class
+        public function testStatic()
         {
-            public function testStatic()
-            {
-                return function () {
-                    return 'second';
-                };
-            }
-        }, false);
+            return fn () => 'second';
+        }
+    }, false);
 
-        $this->assertSame('first', (new Factory)->testStatic());
-        $this->assertSame('first', Factory::testStatic());
-    }
+    expect($this->factory->testStatic())->toBe('first')
+        ->and(Factory::testStatic())->toBe('first');
+});
 
-    public function testRawJsonAndFormBodiesAreAvailableToRequestAssertions()
-    {
-        $factory = new Factory;
-        $factory->fake();
-        $factory->withBody('{"name":"Ada"}', 'application/json')->post('https://api.test/json');
-        $factory->withBody('page=2', 'application/x-www-form-urlencoded')->put('https://api.test/form');
-        $factory->head('https://api.test/head?sort=asc');
-        $records = $factory->recorded()->all();
-        $this->assertSame(['name' => 'Ada'], $records[0][0]->data());
-        $this->assertSame(['page' => '2'], $records[1][0]->data());
-        $this->assertSame(['sort' => 'asc'], $records[2][0]->data());
-        $this->expectException(LogicException::class);
-        unset($records[2][0]['sort']);
-    }
+it('exposes raw bodies to request assertions', function (string $method, string $body, string $type, array $data) {
+    $this->factory->fake()->withBody($body, $type)->$method('https://api.test');
 
-    public function testResponseArrayAccessIsReadOnly()
-    {
-        $factory = new Factory;
-        $factory->fake(['*' => ['id' => 42]]);
-        $response = $factory->get('https://api.test');
-        $this->assertSame(42, $response['id']);
-        $this->expectException(LogicException::class);
-        $response['id'] = 7;
-    }
+    expect($this->factory->recorded()->first()[0]->data())->toBe($data);
+})->with([
+    'JSON' => ['post', '{"name":"Ada"}', 'application/json', ['name' => 'Ada']],
+    'form' => ['put', 'page=2', 'application/x-www-form-urlencoded', ['page' => '2']],
+]);
+
+it('exposes HEAD query data as read-only request offsets', function () {
+    $this->factory->fake()->head('https://api.test/head?sort=asc');
+    $request = $this->factory->recorded()->first()[0];
+
+    expect($request->data())->toBe(['sort' => 'asc']);
+    expect(function () use ($request) {
+        unset($request['sort']);
+    })->toThrow(LogicException::class);
+});
+
+it('exposes read-only response offsets', function () {
+    $response = $this->factory->fake(['*' => ['id' => 42]])->get('https://api.test');
+
+    expect($response['id'])->toBe(42)
+        ->and(fn () => $response['id'] = 7)->toThrow(LogicException::class);
+});
+
+function uploadStream(string $contents)
+{
+    $stream = fopen('php://temp', 'w+');
+    fwrite($stream, $contents);
+    rewind($stream);
+
+    return $stream;
+}
+
+function uploadAttempts(PendingRequest $client): array
+{
+    $sent = [];
+    $transport = function ($request) use (&$sent) {
+        $sent[] = $request->getBody()->getContents();
+
+        return Create::promiseFor(new PsrResponse(count($sent) === 1 ? 503 : 200));
+    };
+
+    $client->withOptions(['handler' => $transport])->retry(2)->post('https://api.test/upload');
+
+    return $sent;
 }

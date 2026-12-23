@@ -17,7 +17,8 @@
     },
     "require-dev": {
         "illuminate/container": ">=5.0 <14.0",
-        "phpunit/phpunit": "^6.5 || ^7.5 || ^8.5 || ^9.6 || ^10.5 || ^11.5 || ^12.0 || ^13.0"
+        "pestphp/pest": "^1.23 || ^2.36 || ^3.8 || ^4.0 || ^5.0",
+        "symfony/process": "^5.4 || ^6.0 || ^7.0 || ^8.0"
     },
     "suggest": {
         "phpunit/phpunit": "Required for Http::assertSent() and other request assertions."
@@ -39,10 +40,15 @@
             ]
         }
     },
+    "config": {
+        "allow-plugins": {
+            "pestphp/pest-plugin": true
+        }
+    },
     "scripts": {
-        "test": "vendor/bin/phpunit",
-        "test-coverage": "vendor/bin/phpunit --coverage-text",
-        "test-coverage-html": "vendor/bin/phpunit --coverage-html coverage"
+        "test": "@php vendor/bin/pest",
+        "test-coverage": "@php vendor/bin/pest --coverage --coverage-filter src",
+        "test-coverage-html": "@php vendor/bin/pest --coverage-html coverage --coverage-filter src"
     },
     "minimum-stability": "stable",
     "prefer-stable": true

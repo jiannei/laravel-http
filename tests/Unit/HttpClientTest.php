@@ -31,496 +31,340 @@
 
 namespace Jiannei\LaravelHttp\Tests\Unit;
 
-use Illuminate\Support\Str;
-use Jiannei\LaravelHttp\Client\Factory;
+
 use Jiannei\LaravelHttp\Client\Request;
 use OutOfBoundsException;
-use PHPUnit\Framework\TestCase;
 
-class HttpClientTest extends TestCase
-{
-    public function testStubbedResponsesAreReturnedAfterFaking()
-    {
-        $factory = new Factory;
-        $factory->fake();
+it('returns an OK response for unstubbed URLs after faking', function () {
+    $this->factory->fake();
 
-        $response = $factory->post('http://laravel.com/test-missing-page');
+    $response = $this->factory->post('http://laravel.com/test-missing-page');
 
-        $this->assertTrue($response->ok());
-    }
+    expect($response->ok())->toBeTrue();
+});
 
-    public function testResponseBodyCasting()
-    {
-        $factory = new Factory;
-        $factory->fake([
-            '*' => ['result' => ['foo' => 'bar']],
-        ]);
+it('exposes the response body as a string, array and object', function () {
+    $this->factory->fake([
+        '*' => ['result' => ['foo' => 'bar']],
+    ]);
 
-        $response = $factory->get('http://foo.com/api');
+    $response = $this->factory->get('http://foo.com/api');
 
-        $this->assertSame('{"result":{"foo":"bar"}}', $response->body());
-        $this->assertSame('{"result":{"foo":"bar"}}', (string) $response);
-        $this->assertTrue(is_array($response->json()));
-        $this->assertSame(['foo' => 'bar'], $response->json()['result']);
-        $this->assertSame(['foo' => 'bar'], $response['result']);
-        $this->assertTrue(is_object($response->object()));
-        $this->assertSame('bar', $response->object()->result->foo);
-    }
+    expect($response->body())->toBe('{"result":{"foo":"bar"}}')
+        ->and((string) $response)->toBe('{"result":{"foo":"bar"}}')
+        ->and($response->json())->toBeArray()
+        ->and($response->json()['result'])->toBe(['foo' => 'bar'])
+        ->and($response['result'])->toBe(['foo' => 'bar'])
+        ->and($response->object())->toBeObject()
+        ->and($response->object()->result->foo)->toBe('bar');
+});
 
-    public function testUrlsCanBeStubbedByPath()
-    {
-        $factory = new Factory;
-        $factory->fake([
-            'foo.com/*' => ['page' => 'foo'],
-            'bar.com/*' => ['page' => 'bar'],
-            '*' => ['page' => 'fallback'],
-        ]);
+it('matches URL stubs by path and falls back to the wildcard', function () {
+    $this->factory->fake([
+        'foo.com/*' => ['page' => 'foo'],
+        'bar.com/*' => ['page' => 'bar'],
+        '*' => ['page' => 'fallback'],
+    ]);
 
-        $fooResponse = $factory->post('http://foo.com/test');
-        $barResponse = $factory->post('http://bar.com/test');
-        $fallbackResponse = $factory->post('http://fallback.com/test');
+    $fooResponse = $this->factory->post('http://foo.com/test');
+    $barResponse = $this->factory->post('http://bar.com/test');
+    $fallbackResponse = $this->factory->post('http://fallback.com/test');
 
-        $this->assertSame('foo', $fooResponse['page']);
-        $this->assertSame('bar', $barResponse['page']);
-        $this->assertSame('fallback', $fallbackResponse['page']);
+    expect($fooResponse['page'])->toBe('foo')
+        ->and($barResponse['page'])->toBe('bar')
+        ->and($fallbackResponse['page'])->toBe('fallback');
 
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/test'
-                && $request->hasHeader('Content-Type', 'application/json');
-        });
-    }
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'http://foo.com/test'
+        && $request->hasHeader('Content-Type', 'application/json'));
+});
 
-    public function testCanSendJsonData()
-    {
-        $factory = new Factory;
-        $factory->fake();
+it('sends JSON data with single and multi-value headers', function () {
+    $this->factory->fake();
 
-        $factory->withHeaders([
-            'X-Test-Header' => 'foo',
-            'X-Test-ArrayHeader' => ['bar', 'baz'],
-        ])->post('http://foo.com/json', [
-            'name' => 'Taylor',
-        ]);
+    $this->factory->withHeaders([
+        'X-Test-Header' => 'foo',
+        'X-Test-ArrayHeader' => ['bar', 'baz'],
+    ])->post('http://foo.com/json', [
+        'name' => 'Taylor',
+    ]);
 
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/json'
-                && $request->hasHeader('Content-Type', 'application/json')
-                && $request->hasHeader('X-Test-Header', 'foo')
-                && $request->hasHeader('X-Test-ArrayHeader', ['bar', 'baz'])
-                && $request['name'] === 'Taylor';
-        });
-    }
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'http://foo.com/json'
+        && $request->hasHeader('Content-Type', 'application/json')
+        && $request->hasHeader('X-Test-Header', 'foo')
+        && $request->hasHeader('X-Test-ArrayHeader', ['bar', 'baz'])
+        && $request['name'] === 'Taylor');
+});
 
-    public function testCanSendFormData()
-    {
-        $factory = new Factory;
-        $factory->fake();
+it('sends form-encoded data', function () {
+    $this->factory->fake();
 
-        $factory->asForm()->post('http://foo.com/form', [
-            'name' => 'Taylor',
-            'title' => 'Laravel Developer',
-        ]);
+    $this->factory->asForm()->post('http://foo.com/form', [
+        'name' => 'Taylor',
+        'title' => 'Laravel Developer',
+    ]);
 
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/form'
-                && $request->hasHeader('Content-Type', 'application/x-www-form-urlencoded')
-                && $request['name'] === 'Taylor';
-        });
-    }
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'http://foo.com/form'
+        && $request->hasHeader('Content-Type', 'application/x-www-form-urlencoded')
+        && $request['name'] === 'Taylor');
+});
 
-    public function testSpecificRequestIsNotBeingSent()
-    {
-        $factory = new Factory;
-        $factory->fake();
+it('confirms that a request with a different payload was not sent', function () {
+    $this->factory->fake();
 
-        $factory->post('http://foo.com/form', [
-            'name' => 'Taylor',
-        ]);
+    $this->factory->post('http://foo.com/form', ['name' => 'Taylor']);
 
-        $factory->assertNotSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/form'
-                && $request['name'] === 'Peter';
-        });
-    }
+    $this->factory->assertNotSent(fn (Request $request) => $request->url() === 'http://foo.com/form'
+        && $request['name'] === 'Peter');
+});
 
-    public function testNoRequestIsNotBeingSent()
-    {
-        $factory = new Factory;
-        $factory->fake();
+it('confirms that nothing was sent after faking', function () {
+    $this->factory->fake();
 
-        $factory->assertNothingSent();
-    }
+    $this->factory->assertNothingSent();
+});
 
-    public function testRequestCount()
-    {
-        $factory = new Factory;
-        $factory->fake();
-        $factory->assertSentCount(0);
+it('counts each request sent', function () {
+    $this->factory->fake();
+    $this->factory->assertSentCount(0);
 
-        $factory->post('http://foo.com/form', [
-            'name' => 'Taylor',
-        ]);
+    $this->factory->post('http://foo.com/form', ['name' => 'Taylor']);
+    $this->factory->assertSentCount(1);
 
-        $factory->assertSentCount(1);
+    $this->factory->post('http://foo.com/form', ['name' => 'Jim']);
+    $this->factory->assertSentCount(2);
+});
 
-        $factory->post('http://foo.com/form', [
-            'name' => 'Jim',
-        ]);
+it('sends multipart data', function (array $data, array $expectedParts) {
+    $this->factory->fake();
 
-        $factory->assertSentCount(2);
-    }
+    $this->factory->asMultipart()->post('http://foo.com/multipart', $data);
 
-    public function testCanSendMultipartData()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->asMultipart()->post('http://foo.com/multipart', [
-            [
-                'name' => 'foo',
-                'contents' => 'data',
-                'headers' => ['X-Test-Header' => 'foo'],
-            ],
-        ]);
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/multipart'
-                && Str::startsWith($request->header('Content-Type')[0], 'multipart')
-                && $request[0]['name'] === 'foo';
-        });
-    }
-
-    public function testFilesCanBeAttached()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->attach('foo', 'data', 'file.txt', ['X-Test-Header' => 'foo'])
-            ->post('http://foo.com/file');
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/file'
-                && Str::startsWith($request->header('Content-Type')[0], 'multipart')
-                && $request[0]['name'] === 'foo'
-                && $request->hasFile('foo', 'data', 'file.txt');
-        });
-    }
-
-    public function testCanSendMultipartDataWithSimplifiedParameters()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->asMultipart()->post('http://foo.com/multipart', [
+    $request = $this->factory->recorded()->first()[0];
+    expect($request->url())->toBe('http://foo.com/multipart')
+        ->and($request->header('Content-Type')[0])->toStartWith('multipart')
+        ->and($request->data())->toBe($expectedParts);
+})->with([
+    'extended parameters with a custom header' => [
+        [['name' => 'foo', 'contents' => 'data', 'headers' => ['X-Test-Header' => 'foo']]],
+        [['name' => 'foo', 'contents' => 'data', 'headers' => ['X-Test-Header' => 'foo']]],
+    ],
+    'simplified parameters' => [
+        ['foo' => 'bar'],
+        [['name' => 'foo', 'contents' => 'bar']],
+    ],
+    'mixed simplified and extended parameters' => [
+        [
             'foo' => 'bar',
-        ]);
+            ['name' => 'foobar', 'contents' => 'data', 'headers' => ['X-Test-Header' => 'foo']],
+        ],
+        [
+            ['name' => 'foo', 'contents' => 'bar'],
+            ['name' => 'foobar', 'contents' => 'data', 'headers' => ['X-Test-Header' => 'foo']],
+        ],
+    ],
+]);
 
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/multipart'
-                && Str::startsWith($request->header('Content-Type')[0], 'multipart')
-                && $request[0]['name'] === 'foo'
-                && $request[0]['contents'] === 'bar';
-        });
+it('attaches a file to a multipart request', function () {
+    $this->factory->fake();
+
+    $this->factory->attach('foo', 'data', 'file.txt', ['X-Test-Header' => 'foo'])
+        ->post('http://foo.com/file');
+
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'http://foo.com/file'
+        && $request->isMultipart()
+        && $request[0]['name'] === 'foo'
+        && $request->hasFile('foo', 'data', 'file.txt'));
+});
+
+it('sends a bearer token', function () {
+    $this->factory->fake();
+
+    $this->factory->withToken('token')->post('http://foo.com/json');
+
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'http://foo.com/json'
+        && $request->hasHeader('Authorization', 'Bearer token'));
+});
+
+it('returns queued responses in order and throws when the sequence is exhausted', function () {
+    $this->factory->fake([
+        '*' => $this->factory->sequence()
+            ->push('Ok', 201)
+            ->push(['fact' => 'Cats are great!'])
+            ->pushFile(__DIR__.'/../fixtures/test.txt')
+            ->pushStatus(403),
+    ]);
+
+    $response = $this->factory->get('https://example.com');
+    expect($response->body())->toBe('Ok')
+        ->and($response->status())->toBe(201);
+
+    $response = $this->factory->get('https://example.com');
+    expect($response->json())->toBe(['fact' => 'Cats are great!'])
+        ->and($response->status())->toBe(200);
+
+    $response = $this->factory->get('https://example.com');
+    expect($response->body())->toBe("This is a story about something that happened long ago when your grandfather was a child.\n")
+        ->and($response->status())->toBe(200);
+
+    $response = $this->factory->get('https://example.com');
+    expect($response->body())->toBe('')
+        ->and($response->status())->toBe(403);
+
+    expect(fn () => $this->factory->get('https://example.com'))->toThrow(OutOfBoundsException::class);
+});
+
+it('allows further requests when the sequence is configured not to fail when empty', function () {
+    $this->factory->fake([
+        '*' => $this->factory->sequence()->dontFailWhenEmpty()->push('Ok'),
+    ]);
+
+    expect($this->factory->get('https://laravel.com')->body())->toBe('Ok')
+        ->and($this->factory->get('https://laravel.com')->ok())->toBeTrue();
+});
+
+it('confirms that all queued responses were consumed', function () {
+    $this->factory->fake([
+        '*' => $this->factory->sequence()->push('1')->push('2'),
+    ]);
+
+    $this->factory->get('https://example.com');
+    $this->factory->get('https://example.com');
+
+    $this->factory->assertSequencesAreEmpty();
+});
+
+it('fakes a sequence of status codes', function () {
+    $this->factory->fakeSequence()->pushStatus(201)->pushStatus(301);
+
+    expect($this->factory->get('https://example.com')->status())->toBe(201)
+        ->and($this->factory->get('https://example.com')->status())->toBe(301);
+});
+
+it('exposes the configured cookies on the response', function () {
+    $this->factory->fakeSequence()->pushStatus(200);
+
+    $response = $this->factory->withCookies(['foo' => 'bar'], 'https://laravel.com')
+        ->get('https://laravel.com');
+
+    $cookies = $response->cookies()->toArray();
+    expect($cookies)->toHaveCount(1)
+        ->and($cookies[0]['Name'])->toBe('foo')
+        ->and($cookies[0]['Value'])->toBe('bar')
+        ->and($cookies[0]['Domain'])->toBe('https://laravel.com');
+});
+
+it('sends GET requests with the expected URL and query parameters', function (
+    array $arguments,
+    string $expectedUrl,
+    array $parameters,
+    array $missing = []
+) {
+    $this->factory->fake();
+
+    $this->factory->get(...$arguments);
+
+    $request = $this->factory->recorded()->first()[0];
+    expect($request->url())->toBe($expectedUrl);
+    foreach ($parameters as $key => $value) {
+        expect($request[$key])->toBe($value);
     }
-
-    public function testCanSendMultipartDataWithBothSimplifiedAndExtendedParameters()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->asMultipart()->post('http://foo.com/multipart', [
-            'foo' => 'bar',
-            [
-                'name' => 'foobar',
-                'contents' => 'data',
-                'headers' => ['X-Test-Header' => 'foo'],
-            ],
-        ]);
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/multipart'
-                && Str::startsWith($request->header('Content-Type')[0], 'multipart')
-                && $request[0]['name'] === 'foo'
-                && $request[0]['contents'] === 'bar'
-                && $request[1]['name'] === 'foobar'
-                && $request[1]['contents'] === 'data'
-                && $request[1]['headers']['X-Test-Header'] === 'foo';
-        });
+    foreach ($missing as $key) {
+        expect(isset($request[$key]))->toBeFalse();
     }
+})->with([
+    'query passed as an array' => [
+        ['http://foo.com/get', ['foo' => 'bar']],
+        'http://foo.com/get?foo=bar',
+        ['foo' => 'bar'],
+    ],
+    'query passed as a string' => [
+        ['http://foo.com/get', 'foo=bar'],
+        'http://foo.com/get?foo=bar',
+        ['foo' => 'bar'],
+    ],
+    'query already in the URL' => [
+        ['http://foo.com/get?foo=bar&page=1'],
+        'http://foo.com/get?foo=bar&page=1',
+        ['foo' => 'bar', 'page' => '1'],
+    ],
+    'semicolons in the URL are neither encoded nor treated as separators' => [
+        ['http://foo.com/get?foo;bar;1;5;10&page=1'],
+        'http://foo.com/get?foo;bar;1;5;10&page=1',
+        ['page' => '1'],
+        ['foo', 'bar'],
+    ],
+    'array replaces the existing query' => [
+        ['http://foo.com/get?foo=bar&page=1', ['hello' => 'world']],
+        'http://foo.com/get?hello=world',
+        ['hello' => 'world'],
+    ],
+    'semicolons and spaces in an array key are encoded' => [
+        ['http://foo.com/get', ['foo;bar; space test' => 'laravel']],
+        'http://foo.com/get?foo%3Bbar%3B%20space%20test=laravel',
+        ['foo;bar; space test' => 'laravel'],
+    ],
+]);
 
-    public function testItCanSendToken()
-    {
-        $factory = new Factory;
-        $factory->fake();
+it('matches request headers', function ($headers) {
+    $this->factory->fake();
 
-        $factory->withToken('token')->post('http://foo.com/json');
+    $this->factory->withHeaders([
+        'X-Test-Header' => 'foo',
+        'X-Test-ArrayHeader' => ['bar', 'baz'],
+    ])->post('http://foo.com/json');
 
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/json'
-                && $request->hasHeader('Authorization', 'Bearer token');
-        });
-    }
+    $this->factory->assertSent(fn (Request $request) => $request->url() === 'http://foo.com/json'
+        && $request->hasHeaders($headers));
+})->with([
+    'multiple header names and values' => [[
+        'X-Test-Header' => 'foo',
+        'X-Test-ArrayHeader' => ['bar', 'baz'],
+    ]],
+    'a single header name' => ['X-Test-Header'],
+]);
 
-    public function testSequenceBuilder()
-    {
-        $factory = new Factory;
-        $factory->fake([
-            '*' => $factory->sequence()
-                ->push('Ok', 201)
-                ->push(['fact' => 'Cats are great!'])
-                ->pushFile(__DIR__.'/../fixtures/test.txt')
-                ->pushStatus(403),
-        ]);
+it('writes a fake response to a file using the sink option', function () {
+    $this->factory->fakeSequence()->push('abc123');
+    $destination = sys_get_temp_dir().'/laravel-http-'.bin2hex(random_bytes(16)).'.txt';
 
-        $response = $factory->get('https://example.com');
-        $this->assertSame('Ok', $response->body());
-        $this->assertSame(201, $response->status());
+    try {
+        $this->factory->withOptions(['sink' => $destination])->get('https://example.com');
 
-        $response = $factory->get('https://example.com');
-        $this->assertSame(['fact' => 'Cats are great!'], $response->json());
-        $this->assertSame(200, $response->status());
-
-        $response = $factory->get('https://example.com');
-        $this->assertSame("This is a story about something that happened long ago when your grandfather was a child.\n", $response->body());
-        $this->assertSame(200, $response->status());
-
-        $response = $factory->get('https://example.com');
-        $this->assertSame('', $response->body());
-        $this->assertSame(403, $response->status());
-
-        $this->expectException(OutOfBoundsException::class);
-
-        $factory->get('https://example.com');
-    }
-
-    public function testSequenceBuilderCanKeepGoingWhenEmpty()
-    {
-        $factory = new Factory;
-        $factory->fake([
-            '*' => $factory->sequence()
-                ->dontFailWhenEmpty()
-                ->push('Ok'),
-        ]);
-
-        $response = $factory->get('https://laravel.com');
-        $this->assertSame('Ok', $response->body());
-
-        // The sequence is empty, but it should not fail.
-        $factory->get('https://laravel.com');
-    }
-
-    public function testAssertSequencesAreEmpty()
-    {
-        $factory = new Factory;
-        $factory->fake([
-            '*' => $factory->sequence()
-                ->push('1')
-                ->push('2'),
-        ]);
-
-        $factory->get('https://example.com');
-        $factory->get('https://example.com');
-
-        $factory->assertSequencesAreEmpty();
-    }
-
-    public function testFakeSequence()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()
-            ->pushStatus(201)
-            ->pushStatus(301);
-
-        $this->assertSame(201, $factory->get('https://example.com')->status());
-        $this->assertSame(301, $factory->get('https://example.com')->status());
-    }
-
-    public function testWithCookies()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()->pushStatus(200);
-
-        $response = $factory->withCookies(
-            ['foo' => 'bar'], 'https://laravel.com'
-        )->get('https://laravel.com');
-
-        $this->assertCount(1, $response->cookies()->toArray());
-
-        $responseCookie = $response->cookies()->toArray()[0];
-
-        $this->assertSame('foo', $responseCookie['Name']);
-        $this->assertSame('bar', $responseCookie['Value']);
-        $this->assertSame('https://laravel.com', $responseCookie['Domain']);
-    }
-
-    public function testGetWithArrayQueryParam()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->get('http://foo.com/get', ['foo' => 'bar']);
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/get?foo=bar'
-                && $request['foo'] === 'bar';
-        });
-    }
-
-    public function testGetWithStringQueryParam()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->get('http://foo.com/get', 'foo=bar');
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/get?foo=bar'
-                && $request['foo'] === 'bar';
-        });
-    }
-
-    public function testGetWithQuery()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->get('http://foo.com/get?foo=bar&page=1');
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/get?foo=bar&page=1'
-                && $request['foo'] === 'bar'
-                && $request['page'] === '1';
-        });
-    }
-
-    public function testGetWithQueryWontEncode()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->get('http://foo.com/get?foo;bar;1;5;10&page=1');
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/get?foo;bar;1;5;10&page=1'
-                && ! isset($request['foo'])
-                && ! isset($request['bar'])
-                && $request['page'] === '1';
-        });
-    }
-
-    public function testGetWithArrayQueryParamOverwrites()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->get('http://foo.com/get?foo=bar&page=1', ['hello' => 'world']);
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/get?hello=world'
-                && $request['hello'] === 'world';
-        });
-    }
-
-    public function testGetWithArrayQueryParamEncodes()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->get('http://foo.com/get', ['foo;bar; space test' => 'laravel']);
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/get?foo%3Bbar%3B%20space%20test=laravel'
-                && $request['foo;bar; space test'] === 'laravel';
-        });
-    }
-
-    public function testCanConfirmManyHeaders()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->withHeaders([
-            'X-Test-Header' => 'foo',
-            'X-Test-ArrayHeader' => ['bar', 'baz'],
-        ])->post('http://foo.com/json');
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/json'
-                && $request->hasHeaders([
-                    'X-Test-Header' => 'foo',
-                    'X-Test-ArrayHeader' => ['bar', 'baz'],
-                ]);
-        });
-    }
-
-    public function testCanConfirmManyHeadersUsingAString()
-    {
-        $factory = new Factory;
-        $factory->fake();
-
-        $factory->withHeaders([
-            'X-Test-Header' => 'foo',
-            'X-Test-ArrayHeader' => ['bar', 'baz'],
-        ])->post('http://foo.com/json');
-
-        $factory->assertSent(function (Request $request) {
-            return $request->url() === 'http://foo.com/json'
-                && $request->hasHeaders('X-Test-Header');
-        });
-    }
-
-    public function testSinkToFile()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()->push('abc123');
-
-        $destination = sys_get_temp_dir().'/laravel-http-'.bin2hex(random_bytes(16)).'.txt';
-
-        try {
-            $factory->withOptions(['sink' => $destination])->get('https://example.com');
-
-            $this->assertFileExists($destination);
-            $this->assertSame('abc123', file_get_contents($destination));
-        } finally {
-            if (is_file($destination)) {
-                unlink($destination);
-            }
+        expect($destination)->toBeFile()
+            ->and(file_get_contents($destination))->toBe('abc123');
+    } finally {
+        if (is_file($destination)) {
+            unlink($destination);
         }
     }
+});
 
-    public function testSinkToResource()
-    {
-        $factory = new Factory;
-        $factory->fakeSequence()->push('abc123');
+it('writes a fake response to a stream and rewinds it', function () {
+    $this->factory->fakeSequence()->push('abc123');
+    $resource = fopen('php://temp', 'w+');
 
-        $resource = fopen('php://temp', 'w+');
+    try {
+        $this->factory->sink($resource)->get('https://example.com');
 
-        try {
-            $factory->sink($resource)->get('https://example.com');
-
-            $this->assertSame(0, ftell($resource));
-            $this->assertSame('abc123', stream_get_contents($resource));
-        } finally {
-            fclose($resource);
-        }
+        expect(ftell($resource))->toBe(0)
+            ->and(stream_get_contents($resource))->toBe('abc123');
+    } finally {
+        fclose($resource);
     }
+});
 
-    public function testSinkWhenStubbedByPath()
-    {
-        $factory = new Factory;
-        $factory->fake([
-            'foo.com/*' => ['page' => 'foo'],
-            '*' => ['page' => 'fallback'],
-        ]);
+it('writes the matching path stub to the sink instead of the fallback', function () {
+    $this->factory->fake([
+        'foo.com/*' => ['page' => 'foo'],
+        '*' => ['page' => 'fallback'],
+    ]);
+    $resource = fopen('php://temp', 'w+');
 
-        $resource = fopen('php://temp', 'w+');
+    try {
+        $this->factory->sink($resource)->get('http://foo.com/test');
 
-        try {
-            $factory->sink($resource)->get('http://foo.com/test');
-
-            $this->assertSame(json_encode(['page' => 'foo']), stream_get_contents($resource));
-        } finally {
-            fclose($resource);
-        }
+        expect(stream_get_contents($resource))->toBe(json_encode(['page' => 'foo']));
+    } finally {
+        fclose($resource);
     }
-}
+});

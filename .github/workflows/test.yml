@@ -29,11 +29,12 @@ jobs:
       - run: composer update --with 'illuminate/support:${{ matrix.illuminate }}' --with 'illuminate/container:${{ matrix.illuminate }}' --prefer-dist --no-interaction --no-progress
       - run: composer audit --locked --no-dev
       - run: composer test
-      - run: python3 tests/Integration/transport.py
-      - name: Verify production install
+      - name: Test a production install with Pest
+        env:
+          LARAVEL_HTTP_TEST_APP: ${{ runner.temp }}/http-production
         run: |
-          composer install --no-dev --no-interaction --no-progress
-          python3 tests/Integration/transport.py
+          COMPOSER_VENDOR_DIR="$LARAVEL_HTTP_TEST_APP/vendor" composer install --no-dev --no-plugins --no-scripts --no-interaction --no-progress
+          composer test -- tests/Feature/TransportTest.php
 
   framework:
     name: Laravel ${{ matrix.laravel }} / PHP ${{ matrix.php }} / Guzzle ${{ matrix.guzzle }}
@@ -42,12 +43,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { php: '7.0', laravel: '5.5', testbench: '3.5.*', guzzle: '^6.5.8', composer: '2.2' }
-          - { php: '7.1', laravel: '5.8', testbench: '3.8.*', guzzle: '^6.5.8', composer: '2.2' }
-          - { php: '7.4', laravel: '6', testbench: '^4.0', guzzle: '^7.5', composer: '2.2' }
-          - { php: '7.4', laravel: '7', testbench: '^5.0', guzzle: '^7.5', composer: '2.2' }
-          - { php: '8.4', laravel: '13', testbench: '^11.0', guzzle: '^7.5', composer: 'v2' }
-          - { php: '8.4', laravel: '13', testbench: '^11.0', guzzle: '^8.0', composer: 'v2' }
+          - { php: '7.0', laravel: '5.5', guzzle: '^6.5.8', composer: '2.2' }
+          - { php: '7.1', laravel: '5.8', guzzle: '^6.5.8', composer: '2.2' }
+          - { php: '7.4', laravel: '6', guzzle: '^7.5', composer: '2.2' }
+          - { php: '7.4', laravel: '7', guzzle: '^6.5.8', composer: '2.2' }
+          - { php: '7.4', laravel: '7', guzzle: '^7.5', composer: '2.2' }
+          - { php: '8.4', laravel: '13', guzzle: '^7.5', composer: 'v2' }
+          - { php: '8.4', laravel: '13', guzzle: '^8.0', composer: 'v2' }
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -56,22 +58,28 @@ jobs:
           extensions: curl, dom, mbstring, xml, xmlwriter
           coverage: none
           tools: composer:${{ matrix.composer }}
-      - run: find src tests -name '*.php' -print0 | xargs -0 -n1 php -l
-      - name: Install matching Testbench in this disposable checkout
-        run: |
-          composer --no-plugins require --dev 'orchestra/testbench:${{ matrix.testbench }}' --no-update
-          composer update --with 'guzzlehttp/guzzle:${{ matrix.guzzle }}' --prefer-dist --no-interaction --no-progress --no-plugins --no-scripts
-          composer --no-plugins show laravel/framework
-      - run: composer --no-plugins run-script test
-      - run: vendor/bin/phpunit tests/Integration/FrameworkTest.php
-      - run: python3 tests/Integration/transport.py
-      - name: Verify package discovery from a production consumer
+      - run: find src tests/fixtures -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Install the production consumer with its target PHP
         working-directory: ${{ runner.temp }}
         run: |
+          php -r 'echo "LARAVEL_HTTP_TEST_PHP=", realpath(PHP_BINARY), PHP_EOL;' >> "$GITHUB_ENV"
           mkdir http-consumer
           composer --working-dir=http-consumer init --name=tests/http-consumer --no-interaction
           composer --working-dir=http-consumer config repositories.local path "$GITHUB_WORKSPACE"
           composer --working-dir=http-consumer require 'jiannei/laravel-http:*@dev' 'laravel/framework:${{ matrix.laravel }}.*' 'guzzlehttp/guzzle:${{ matrix.guzzle }}' --no-update --no-interaction
           composer --working-dir=http-consumer update --no-dev --no-scripts --no-plugins --prefer-dist --no-interaction --no-progress
-      - run: php "$GITHUB_WORKSPACE/tests/Integration/discovery.php"
-        working-directory: ${{ runner.temp }}/http-consumer
+      - name: Set up a separate PHP for Pest on PHP 7.0 and 7.1
+        if: matrix.php == '7.0' || matrix.php == '7.1'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '7.4'
+          extensions: curl, dom, mbstring, xml, xmlwriter
+          coverage: none
+          tools: composer:2.2
+      - run: composer update --with 'guzzlehttp/guzzle:${{ matrix.guzzle }}' --prefer-dist --no-interaction --no-progress
+      - name: Test client, transport and framework with Pest
+        env:
+          LARAVEL_HTTP_TEST_APP: ${{ runner.temp }}/http-consumer
+        run: |
+          composer test
+          composer test -- tests/Integration/FrameworkTest.php
