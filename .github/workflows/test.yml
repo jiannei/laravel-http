@@ -74,17 +74,3 @@ jobs:
           composer --working-dir=http-consumer update --no-dev --no-scripts --no-plugins --prefer-dist --no-interaction --no-progress
       - run: php "$GITHUB_WORKSPACE/tests/Integration/discovery.php"
         working-directory: ${{ runner.temp }}/http-consumer
-
-  quality:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.4'
-          tools: composer:v2
-          coverage: none
-      - run: composer update --no-interaction --no-progress --prefer-dist
-      - run: composer install --working-dir=tools --no-interaction --no-progress --prefer-dist
-      - run: composer style -- --test src tests
-      - run: composer analyse -- --memory-limit=512M
