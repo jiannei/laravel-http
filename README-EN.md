@@ -57,12 +57,34 @@ $user = Http::withToken($token)
     ->json();
 ```
 
-**Simulate a retry in a PHPUnit test.** The first request returns 503. The retry succeeds after 100 milliseconds without accessing the network.
+**Simulate a retry in a Pest test.** The first request returns 503. The retry succeeds after 100 milliseconds without accessing the network.
 
 ```php
-Http::fakeSequence()->pushStatus(503)->push(['id' => 42, 'name' => 'Ada']);
+it('returns the user after a retry', function () {
+    Http::fakeSequence()->pushStatus(503)->push(['id' => 42, 'name' => 'Ada']);
 
-$user = Http::retry(2, 100)->get('https://api.example.test/users/42')->json();
+    $user = Http::retry(2, 100)->get('https://api.example.test/users/42')->json();
 
-Http::assertSentCount(2);
+    expect($user['id'])->toBe(42);
+    Http::assertSentCount(2);
+});
 ```
+
+## Running the tests
+
+This repository's [Pest](https://pestphp.com/) suite requires PHP 7.4 or later. PHP 8.4+ is recommended. Applications using this package do not need Pest.
+
+```shell
+composer install
+composer test
+composer test -- tests/Unit/PendingRequestTest.php
+```
+
+Pest runs the tests for every Laravel version. CI installs the application separately with `--no-dev` and runs it on its target PHP version to avoid dependency conflicts with Pest. To reproduce this locally, set `LARAVEL_HTTP_TEST_APP` to the separate application's directory and `LARAVEL_HTTP_TEST_PHP` to its PHP executable, then run:
+
+```shell
+composer test -- tests/Feature/TransportTest.php
+composer test -- tests/Integration/FrameworkTest.php
+```
+
+With PCOV or Xdebug coverage enabled, use `composer test-coverage` for a terminal report or `composer test-coverage-html` to generate an HTML report in `coverage/`.

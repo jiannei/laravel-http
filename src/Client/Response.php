@@ -2,22 +2,33 @@
 
 /*
  * This file is part of jiannei/laravel-http (MIT).
- * Adapted from Laravel v7.30.7 (c) Taylor Otwell. See LICENSE.
+ * Adapted from Laravel v13.50.0 (c) Taylor Otwell. See LICENSE.
  */
 
 namespace Jiannei\LaravelHttp\Client;
 
 use ArrayAccess;
+use Closure;
 use GuzzleHttp\Cookie\CookieJarInterface;
+use GuzzleHttp\Psr7\StreamWrapper;
 use GuzzleHttp\TransferStats;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Fluent;
+use Illuminate\Support\HigherOrderTapProxy;
+use InvalidArgumentException;
 use Jiannei\LaravelHttp\Support\Traits\Macroable;
 use LogicException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\UriInterface;
 
-/** @implements ArrayAccess<array-key, mixed> */
+/**
+ * @implements ArrayAccess<array-key, mixed>
+ *
+ * @mixin ResponseInterface
+ */
 class Response implements ArrayAccess
 {
+    use Concerns\DeterminesStatusCode;
     use Macroable {
         __call as macroCall;
     }
@@ -35,6 +46,15 @@ class Response implements ArrayAccess
      * @var mixed
      */
     protected $decoded;
+
+    /** @var int|null Null until the first decode, even when the decoded value is null. */
+    protected $decodingFlags;
+
+    /** @var int */
+    public static $defaultJsonDecodingFlags = 0;
+
+    /** @var int|false|null */
+    protected $truncateExceptionsAt;
 
     /** @var CookieJarInterface|null */
     public $cookies;
@@ -64,27 +84,119 @@ class Response implements ArrayAccess
     }
 
     /**
-     * Get the JSON decoded body of the response as an array or scalar value.
+     * Get the decoded JSON body or a value at the given path.
      *
+     * @param  string|array<array-key, array-key|null>|null  $key
+     * @param  mixed  $default
+     * @param  int|null  $flags
      * @return mixed
      */
-    public function json()
+    public function json($key = null, $default = null, $flags = null)
     {
-        if ($this->decoded === null) {
-            $this->decoded = json_decode($this->body(), true);
+        $flags = $flags ?? self::$defaultJsonDecodingFlags;
+
+        if ($this->decodingFlags !== $flags) {
+            $this->decoded = json_decode($this->body(), true, 512, $flags);
+            $this->decodingFlags = $flags;
         }
 
-        return $this->decoded;
+        return self::dataGet($this->decoded, $key, $default);
     }
 
     /**
-     * Get the JSON decoded body of the response as an object.
+     * Resolve paths on JSON data without relying on the host's version of data_get().
      *
+     * @param  mixed  $target
+     * @param  string|array<array-key, array-key|null>|null  $key
+     * @param  mixed  $default
      * @return mixed
      */
-    public function object()
+    private static function dataGet($target, $key, $default = null)
     {
-        return json_decode($this->body(), false);
+        if ($key === null) {
+            return $target;
+        }
+
+        $segments = is_array($key) ? $key : explode('.', $key);
+
+        foreach ($segments as $index => $segment) {
+            unset($segments[$index]);
+
+            if ($segment === null) {
+                return $target;
+            }
+
+            if ($segment === '*') {
+                if (! is_array($target)) {
+                    return value($default);
+                }
+
+                // A missing key inside a wildcard contributes null, not the outer default.
+                $result = [];
+                foreach ($target as $item) {
+                    $result[] = self::dataGet($item, $segments);
+                }
+
+                return in_array('*', $segments, true)
+                    ? array_merge([], ...array_filter($result, 'is_array'))
+                    : $result;
+            }
+
+            if ($segment === '{first}' || $segment === '{last}') {
+                if (! is_array($target) && ! is_object($target)) {
+                    throw new InvalidArgumentException('Items cannot be represented by a scalar value.');
+                }
+
+                $segment = key(array_slice((array) $target, $segment === '{first}' ? 0 : -1, 1, true));
+            } elseif (in_array($segment, ['\\*', '\\{first}', '\\{last}'], true)) {
+                $segment = substr($segment, 1);
+            }
+
+            if (is_array($target) && array_key_exists((string) $segment, $target)) {
+                $target = $target[$segment];
+            } elseif (is_object($target) && isset($target->{$segment})) {
+                $target = $target->{$segment};
+            } else {
+                return value($default);
+            }
+        }
+
+        return $target;
+    }
+
+    /**
+     * @param  int|null  $flags
+     * @return mixed
+     */
+    public function object($flags = null)
+    {
+        return json_decode($this->body(), false, 512, $flags ?? self::$defaultJsonDecodingFlags);
+    }
+
+    /**
+     * @param  string|null  $key
+     * @param  int|null  $flags
+     * @return Collection<array-key, mixed>
+     */
+    public function collect($key = null, $flags = null)
+    {
+        return new Collection((array) $this->json($key, null, $flags));
+    }
+
+    /**
+     * @param  string|null  $key
+     * @param  int|null  $flags
+     * @return Fluent
+     */
+    public function fluent($key = null, $flags = null)
+    {
+        return new Fluent((array) $this->json($key, null, $flags));
+    }
+
+    /** @return resource */
+    public function resource()
+    {
+        return StreamWrapper::getResource($this->response->getBody());
     }
 
     /**
@@ -117,6 +229,12 @@ class Response implements ArrayAccess
         return (int) $this->response->getStatusCode();
     }
 
+    /** @return string */
+    public function reason()
+    {
+        return $this->response->getReasonPhrase();
+    }
+
     /**
      * Get the effective URI of the response.
      *
@@ -135,16 +253,6 @@ class Response implements ArrayAccess
     public function successful()
     {
         return $this->status() >= 200 && $this->status() < 300;
-    }
-
-    /**
-     * Determine if the response code was "OK".
-     *
-     * @return bool
-     */
-    public function ok()
-    {
-        return $this->status() === 200;
     }
 
     /**
@@ -187,6 +295,55 @@ class Response implements ArrayAccess
         return $this->status() >= 500;
     }
 
+    /** @return $this */
+    public function onError(callable $callback)
+    {
+        if ($this->failed()) {
+            $callback($this);
+        }
+
+        return $this;
+    }
+
+    /**
+     * @param  callable|null  $callback
+     * @return ($callback is null ? object : $this)
+     */
+    public function tap($callback = null)
+    {
+        if ($callback !== null) {
+            $callback($this);
+
+            return $this;
+        }
+
+        if (class_exists(HigherOrderTapProxy::class)) {
+            return new HigherOrderTapProxy($this);
+        }
+
+        // Early versions of Illuminate Support have no higher-order tap proxy.
+        return new class($this) {
+            /** @var Response */
+            public $target;
+
+            public function __construct(Response $target)
+            {
+                $this->target = $target;
+            }
+
+            /**
+             * @param  array<array-key, mixed>  $parameters
+             * @return Response
+             */
+            public function __call(string $method, array $parameters)
+            {
+                $this->target->{$method}(...$parameters);
+
+                return $this->target;
+            }
+        };
+    }
+
     /**
      * Get the response cookies.
      *
@@ -195,6 +352,20 @@ class Response implements ArrayAccess
     public function cookies()
     {
         return $this->cookies;
+    }
+
+    /** @return array<array-key, mixed> */
+    public function handlerStats()
+    {
+        return $this->transferStats === null ? [] : $this->transferStats->getHandlerStats();
+    }
+
+    /** @return $this */
+    public function close()
+    {
+        $this->response->getBody()->close();
+
+        return $this;
     }
 
     /**
@@ -207,20 +378,198 @@ class Response implements ArrayAccess
         return $this->response;
     }
 
+    /** @return RequestException|null */
+    public function toException()
+    {
+        return $this->failed() ? new RequestException($this, $this->truncateExceptionsAt) : null;
+    }
+
     /**
-     * Throw an exception if a server or client error occurred.
-     *
+     * @param  null|(callable(Response, RequestException): mixed)  $callback
      * @return $this
      *
      * @throws RequestException
      */
-    public function throw()
+    public function throw($callback = null)
     {
-        if ($this->failed()) {
-            throw new RequestException($this);
+        $exception = $this->toException();
+
+        if ($exception !== null) {
+            if (is_callable($callback)) {
+                $callback($this, $exception);
+            }
+
+            throw $exception;
         }
 
         return $this;
+    }
+
+    /**
+     * @param  Closure|bool  $condition
+     * @param  callable|null  $callback
+     * @return $this
+     *
+     * @throws RequestException
+     */
+    public function throwIf($condition, $callback = null)
+    {
+        $condition = $condition instanceof Closure ? $condition($this) : $condition;
+
+        return $condition ? $this->throw($callback) : $this;
+    }
+
+    /**
+     * @param  Closure|bool  $condition
+     * @return $this
+     *
+     * @throws RequestException
+     */
+    public function throwUnless($condition)
+    {
+        $condition = $condition instanceof Closure ? $condition($this) : $condition;
+
+        return $condition ? $this : $this->throw();
+    }
+
+    /**
+     * @param  int|callable  $statusCode
+     * @return bool
+     */
+    private function matchesStatus($statusCode)
+    {
+        return is_callable($statusCode)
+            ? (bool) $statusCode($this->status(), $this)
+            : $this->status() === $statusCode;
+    }
+
+    /**
+     * @param  int|callable  $statusCode
+     * @return $this
+     *
+     * @throws RequestException
+     */
+    public function throwIfStatus($statusCode)
+    {
+        if ($this->matchesStatus($statusCode)) {
+            throw new RequestException($this, $this->truncateExceptionsAt);
+        }
+
+        return $this;
+    }
+
+    /**
+     * @param  int|callable  $statusCode
+     * @return $this
+     *
+     * @throws RequestException
+     */
+    public function throwUnlessStatus($statusCode)
+    {
+        if (! $this->matchesStatus($statusCode)) {
+            throw new RequestException($this, $this->truncateExceptionsAt);
+        }
+
+        return $this;
+    }
+
+    /**
+     * @return $this
+     *
+     * @throws RequestException
+     */
+    public function throwIfClientError()
+    {
+        return $this->clientError() ? $this->throw() : $this;
+    }
+
+    /**
+     * @return $this
+     *
+     * @throws RequestException
+     */
+    public function throwIfServerError()
+    {
+        return $this->serverError() ? $this->throw() : $this;
+    }
+
+    /** @return $this */
+    public function truncateExceptionsAt(int $length)
+    {
+        $this->truncateExceptionsAt = $length;
+
+        return $this;
+    }
+
+    /** @return $this */
+    public function dontTruncateExceptions()
+    {
+        $this->truncateExceptionsAt = false;
+
+        return $this;
+    }
+
+    /**
+     * @param  string|null  $key
+     * @return $this
+     */
+    public function dump($key = null)
+    {
+        $content = $this->body();
+        $json = json_decode($content);
+
+        if (json_last_error() === JSON_ERROR_NONE) {
+            $content = $json;
+        }
+
+        if ($this->transferStats !== null) {
+            $request = $this->transferStats->getRequest();
+            self::dumpValue('"'.$request->getMethod().' '.$request->getUri().'" '.$this->status());
+        }
+
+        self::dumpValue(self::dataGet($content, $key));
+
+        return $this;
+    }
+
+    /**
+     * @param  string|null  $key
+     * @return never
+     */
+    public function dd($key = null)
+    {
+        $this->dump($key);
+
+        exit(1);
+    }
+
+    /** @return $this */
+    public function dumpHeaders()
+    {
+        self::dumpValue($this->headers());
+
+        return $this;
+    }
+
+    /** @return never */
+    public function ddHeaders()
+    {
+        $this->dumpHeaders();
+
+        exit(1);
+    }
+
+    /**
+     * @param  mixed  $value
+     * @return void
+     */
+    private static function dumpValue($value)
+    {
+        if (function_exists('dump')) {
+            dump($value);
+        } else {
+            var_dump($value);
+        }
     }
 
     /**
@@ -298,5 +647,11 @@ class Response implements ArrayAccess
         return static::hasMacro($method)
             ? $this->macroCall($method, $parameters)
             : $this->response->{$method}(...$parameters);
+    }
+
+    /** @return void */
+    public static function flushState()
+    {
+        self::$defaultJsonDecodingFlags = 0;
     }
 }

@@ -28,13 +28,28 @@ jobs:
       - run: composer validate --strict
       - run: composer update --with 'illuminate/support:${{ matrix.illuminate }}' --with 'illuminate/container:${{ matrix.illuminate }}' --prefer-dist --no-interaction --no-progress
       - run: composer audit --locked --no-dev
-      - run: composer test
+      - name: Install production dependencies
+        env:
+          COMPOSER_VENDOR_DIR: ${{ runner.temp }}/http-production/vendor
+        run: composer install --no-dev --no-plugins --no-scripts --no-interaction --no-progress
+      - name: Test the client with Pest
+        run: &loopback-pest |
+          # Only namespace setup runs as root. Pest, fixtures and PHP servers share its loopback.
+          sudo -n unshare --net -- sh -euc '
+            test "$SUDO_UID" -ne 0
+            ip link set lo up
+            exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" \
+              --clear-groups --no-new-privs --reset-env -- "$@"
+          ' sh /usr/bin/env PATH="$PATH" \
+            LARAVEL_HTTP_TEST_PHP="${LARAVEL_HTTP_TEST_PHP:-}" \
+            LARAVEL_HTTP_TEST_APP="${LARAVEL_HTTP_TEST_APP:-}" \
+            LARAVEL_HTTP_NATIVE_APP="${LARAVEL_HTTP_NATIVE_APP:-}" \
+            php vendor/bin/pest ${PEST_FILE:+"$PEST_FILE"}
       - name: Test a production install with Pest
         env:
           LARAVEL_HTTP_TEST_APP: ${{ runner.temp }}/http-production
-        run: |
-          COMPOSER_VENDOR_DIR="$LARAVEL_HTTP_TEST_APP/vendor" composer install --no-dev --no-plugins --no-scripts --no-interaction --no-progress
-          composer test -- tests/Feature/TransportTest.php
+          PEST_FILE: tests/Feature/TransportTest.php
+        run: *loopback-pest
 
   framework:
     name: Laravel ${{ matrix.laravel }} / PHP ${{ matrix.php }} / Guzzle ${{ matrix.guzzle }}
@@ -86,9 +101,51 @@ jobs:
         if: matrix.http_pins
         run: composer require ${{ matrix.http_pins }} --no-update --no-interaction
       - run: composer update --with 'guzzlehttp/guzzle:${{ matrix.guzzle }}' --prefer-dist --no-interaction --no-progress
-      - name: Test client, transport and framework with Pest
+      - name: Test client and transport with Pest
         env:
           LARAVEL_HTTP_TEST_APP: ${{ runner.temp }}/http-consumer
+        run: *loopback-pest
+      - name: Test framework integration with Pest
+        env:
+          LARAVEL_HTTP_TEST_APP: ${{ runner.temp }}/http-consumer
+          PEST_FILE: tests/Integration/FrameworkTest.php
+        run: *loopback-pest
+
+  parity:
+    name: Native parity / Laravel 13.50.0 / PHP 8.4 / Guzzle ${{ matrix.guzzle }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { guzzle: '^7.8.2', promises: '^2.0', psr7: '^2.9' }
+          - { guzzle: '^8.0', promises: '^3.0', psr7: '^3.0' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: curl, dom, mbstring, xml, xmlwriter
+          coverage: none
+          tools: composer:v2
+      - name: Install the Pest runner
+        run: composer update --prefer-dist --no-interaction --no-progress
+      - name: Install independent production clients on the same HTTP stack
+        working-directory: ${{ runner.temp }}
         run: |
-          composer test
-          composer test -- tests/Integration/FrameworkTest.php
+          mkdir http-standalone http-native
+          composer --working-dir=http-standalone init --name=tests/http-standalone --no-interaction
+          composer --working-dir=http-standalone config repositories.local path "$GITHUB_WORKSPACE"
+          composer --working-dir=http-standalone require 'jiannei/laravel-http:*@dev' 'illuminate/events:^13.0' 'guzzlehttp/uri-template:^2.0' --no-update --no-interaction
+          composer --working-dir=http-native init --name=tests/http-native --no-interaction
+          composer --working-dir=http-native require 'laravel/framework:v13.50.0' --no-update --no-interaction
+          for app in http-standalone http-native; do
+            composer --working-dir="$app" require 'guzzlehttp/guzzle:${{ matrix.guzzle }}' 'guzzlehttp/promises:${{ matrix.promises }}' 'guzzlehttp/psr7:${{ matrix.psr7 }}' --no-update --no-interaction
+            composer --working-dir="$app" update --no-dev --no-scripts --no-plugins --prefer-dist --no-interaction --no-progress
+          done
+      - name: Compare standalone and native clients with Pest
+        env:
+          LARAVEL_HTTP_TEST_APP: ${{ runner.temp }}/http-standalone
+          LARAVEL_HTTP_NATIVE_APP: ${{ runner.temp }}/http-native
+          PEST_FILE: tests/Integration/ParityTest.php
+        run: *loopback-pest

@@ -31,9 +31,19 @@
 
 namespace Jiannei\LaravelHttp\Tests\Unit;
 
-
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\Psr7\Response as PsrResponse;
 use Jiannei\LaravelHttp\Client\Request;
 use OutOfBoundsException;
+
+beforeEach(function () {
+    $this->transport = new MockHandler([new PsrResponse(500)]);
+    $this->factory->globalOptions(['handler' => $this->transport]);
+});
+
+afterEach(function () {
+    expect(1 - count($this->transport))->toBe(0);
+});
 
 it('returns an OK response for unstubbed URLs after faking', function () {
     $this->factory->fake();

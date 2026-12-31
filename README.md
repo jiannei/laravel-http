@@ -57,12 +57,34 @@ $user = Http::withToken($token)
     ->json();
 ```
 
-**在 PHPUnit 测试中模拟重试**。首次请求返回 503，100 毫秒后重试成功，不会访问外网。
+**在 Pest 测试中模拟重试**。首次请求返回 503，100 毫秒后重试成功，不会访问外网。
 
 ```php
-Http::fakeSequence()->pushStatus(503)->push(['id' => 42, 'name' => 'Ada']);
+it('重试后返回用户', function () {
+    Http::fakeSequence()->pushStatus(503)->push(['id' => 42, 'name' => 'Ada']);
 
-$user = Http::retry(2, 100)->get('https://api.example.test/users/42')->json();
+    $user = Http::retry(2, 100)->get('https://api.example.test/users/42')->json();
 
-Http::assertSentCount(2);
+    expect($user['id'])->toBe(42);
+    Http::assertSentCount(2);
+});
 ```
+
+## 运行测试
+
+本仓库的 [Pest](https://pestphp.com/) 测试需要 PHP 7.4 及以上版本，推荐 PHP 8.4+。应用使用本包无需安装 Pest。
+
+```shell
+composer install
+composer test
+composer test -- tests/Unit/PendingRequestTest.php
+```
+
+所有 Laravel 版本都通过 Pest 测试。CI 将被测应用以 `--no-dev` 独立安装，使用目标 PHP 运行应用，避免旧版 Laravel 与 Pest 的依赖冲突。本地复测时，将 `LARAVEL_HTTP_TEST_APP` 指向已安装本包的独立应用目录，`LARAVEL_HTTP_TEST_PHP` 指向该应用的 PHP 可执行文件，然后运行：
+
+```shell
+composer test -- tests/Feature/TransportTest.php
+composer test -- tests/Integration/FrameworkTest.php
+```
+
+启用 PCOV 或 Xdebug 的覆盖率模式后，可用 `composer test-coverage` 查看覆盖率，或用 `composer test-coverage-html` 在 `coverage/` 生成 HTML 报告。

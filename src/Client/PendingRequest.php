@@ -2,30 +2,32 @@
 
 /*
  * This file is part of jiannei/laravel-http (MIT).
- * Adapted from Laravel v7.30.7 (c) Taylor Otwell. See LICENSE.
+ * Adapted from Laravel v13.50.0 (c) Taylor Otwell. See LICENSE.
  */
 
 namespace Jiannei\LaravelHttp\Client;
 
 use Closure;
-use GuzzleHttp\Client;
+use Exception;
 use GuzzleHttp\Cookie\CookieJar;
-use GuzzleHttp\Cookie\CookieJarInterface;
-use GuzzleHttp\Exception\ConnectException;
-use GuzzleHttp\Exception\NetworkException;
 use GuzzleHttp\Exception\TransferException;
-use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
 use GuzzleHttp\Promise\Create;
-use GuzzleHttp\Psr7\CachingStream;
-use GuzzleHttp\Psr7\Utils;
-use GuzzleHttp\TransferStats;
+use GuzzleHttp\Promise\PromiseInterface;
+use Illuminate\Contracts\Support\Arrayable;
+use Jiannei\LaravelHttp\Client\Promises\FluentPromise;
+use Jiannei\LaravelHttp\Client\Promises\LazyPromise;
+use Jiannei\LaravelHttp\Support\HigherOrderWhenProxy;
 use Jiannei\LaravelHttp\Support\Retry;
 use Jiannei\LaravelHttp\Support\Traits\Macroable;
-use Psr\Http\Message\RequestInterface;
+use JsonSerializable;
 use Psr\Http\Message\StreamInterface;
+use Throwable;
 
 class PendingRequest
 {
+    use Concerns\InteractsWithTransport;
+    use Concerns\PreparesRequestOptions;
     use Macroable;
 
     /** @var Factory|null */
@@ -34,43 +36,65 @@ class PendingRequest
     /** @var string */
     protected $baseUrl = '';
 
+    /** @var array<string, mixed> */
+    protected $urlParameters = [];
+
     /** @var string */
     protected $bodyFormat = 'json';
 
-    /** @var resource|string|null */
+    /** @var resource|string|StreamInterface|null */
     protected $pendingBody;
 
     /** @var array<int, array<string, mixed>> */
     protected $pendingFiles = [];
 
-    /** @var CookieJarInterface|null */
-    protected $cookies;
+    /** @var array<array-key, mixed> */
+    protected $attributes = [];
 
-    /** @var TransferStats|null */
-    protected $transferStats;
-
-    /** @var array<string, mixed> */
-    protected $options = ['http_errors' => false];
-
-    /** @var int */
+    /** @var int|int[] */
     protected $tries = 1;
 
-    /** @var int */
-    protected $retryDelay = 100;
+    /** @var int|Closure */
+    protected $retryDelay = 0;
+
+    /** @var callable|null */
+    protected $retryWhenCallback;
+
+    /** @var bool */
+    protected $retryThrow = true;
+
+    /** @var callable|null */
+    protected $throwCallback;
+
+    /** @var callable|null */
+    protected $throwIfCallback;
+
+    /** @var int|false|null */
+    protected $truncateExceptionsAt;
 
     /** @var callable[] */
     protected $beforeSendingCallbacks = [];
 
     /** @var callable[] */
-    protected $stubCallbacks = [];
+    protected $afterResponseCallbacks = [];
 
     /** @var callable[] */
-    protected $middleware = [];
+    protected $middleware;
+
+    /** @var bool */
+    protected $async = false;
+
+    /** @var PromiseInterface|null */
+    protected $promise;
+
+    /** @var self|null Original builder of this asynchronous execution. */
+    private $asyncOwner;
 
     /** @param  Factory|null  $factory */
-    public function __construct($factory = null)
+    public function __construct($factory = null, $middleware = [])
     {
         $this->factory = $factory;
+        $this->middleware = $middleware;
     }
 
     /** @return $this */
@@ -81,14 +105,29 @@ class PendingRequest
         return $this;
     }
 
+    /** @return $this */
+    public function withUrlParameters(array $parameters = [])
+    {
+        $this->urlParameters = array_merge($this->urlParameters, $parameters);
+
+        return $this;
+    }
+
+    /** @return $this */
+    public function withQueryParameters(array $parameters)
+    {
+        $this->options = array_merge_recursive($this->options, ['query' => $parameters]);
+
+        return $this;
+    }
+
     /**
-     * @param  resource|string  $content
-     * @param  string  $contentType
+     * @param  resource|string|StreamInterface  $content
      * @return $this
      */
-    public function withBody($content, $contentType)
+    public function withBody($content, $contentType = 'application/json')
     {
-        $this->pendingBody = $content;
+        $this->pendingBody = $this->normalizeBody($content);
 
         return $this->bodyFormat('body')->contentType($contentType);
     }
@@ -106,20 +145,25 @@ class PendingRequest
     }
 
     /**
-     * @param  string  $name
-     * @param  resource|string  $contents
+     * @param  string|array  $name
+     * @param  resource|string|StreamInterface  $contents
      * @param  string|null  $filename
      * @param  array<string, string>  $headers
      * @return $this
      */
-    public function attach($name, $contents, $filename = null, array $headers = [])
+    public function attach($name, $contents = '', $filename = null, array $headers = [])
     {
-        $file = ['name' => $name, 'contents' => $contents];
+        if (is_array($name)) {
+            foreach ($name as $file) {
+                $this->attach(...$file);
+            }
+
+            return $this;
+        }
+
+        $file = ['name' => $name, 'contents' => $contents, 'headers' => $headers];
         if ($filename !== null) {
             $file['filename'] = $filename;
-        }
-        if ($headers) {
-            $file['headers'] = $headers;
         }
         $this->pendingFiles[] = $file;
 
@@ -148,7 +192,7 @@ class PendingRequest
     /** @return $this */
     public function contentType(string $contentType)
     {
-        return $this->withHeaders(['Content-Type' => $contentType]);
+        return $this->replaceHeaders(['Content-Type' => $contentType]);
     }
 
     /** @return $this */
@@ -157,59 +201,94 @@ class PendingRequest
         return $this->accept('application/json');
     }
 
-    /**
-     * @param  string  $contentType
-     * @return $this
-     */
+    /** @return $this */
     public function accept($contentType)
     {
-        return $this->withHeaders(['Accept' => $contentType]);
-    }
-
-    /**
-     * @param  array<string, string|string[]>  $headers
-     * @return $this
-     */
-    public function withHeaders(array $headers)
-    {
-        return $this->withOptions(['headers' => $headers]);
+        return $this->withHeader('Accept', $contentType);
     }
 
     /** @return $this */
-    public function withBasicAuth(string $username, string $password)
+    public function withHeader($name, $value)
     {
+        return $this->withHeaders([$name => $value]);
+    }
+
+    /** @return $this */
+    public function withHeaders(array $headers)
+    {
+        $byName = [];
+        foreach ($headers as $name => $value) {
+            $byName[strtolower($name)] = [$name, $value];
+        }
+        $options = ['headers' => array_column($byName, 1, 0)];
+        $this->options = array_merge_recursive($this->withoutStaleCredentials($this->options, $options), $options);
+
+        return $this;
+    }
+
+    /** @return $this */
+    public function replaceHeaders(array $headers)
+    {
+        $this->options = $this->withoutStaleCredentials($this->options, ['headers' => $headers]);
+        $this->options['headers'] = array_merge($this->options['headers'] ?? [], $headers);
+
+        return $this;
+    }
+
+    /** @return $this */
+    public function withBasicAuth(
+        string $username,
+        #[\SensitiveParameter]
+        string $password
+    ) {
         return $this->withOptions(['auth' => [$username, $password]]);
     }
 
-    /**
-     * @param  string  $username
-     * @param  string  $password
-     * @return $this
-     */
-    public function withDigestAuth($username, $password)
-    {
+    /** @return $this */
+    public function withDigestAuth(
+        $username,
+        #[\SensitiveParameter]
+        $password
+    ) {
         return $this->withOptions(['auth' => [$username, $password, 'digest']]);
     }
 
-    /**
-     * @param  string  $token
-     * @param  string  $type
-     * @return $this
-     */
-    public function withToken($token, $type = 'Bearer')
-    {
-        return $this->withHeaders(['Authorization' => trim($type.' '.$token)]);
+    /** @return $this */
+    public function withNtlmAuth(
+        $username,
+        #[\SensitiveParameter]
+        $password
+    ) {
+        return $this->withOptions(['auth' => [$username, $password, 'ntlm']]);
     }
 
-    /**
-     * @param  array<string, string>  $cookies
-     * @return $this
-     */
+    /** @return $this */
+    public function withToken(
+        #[\SensitiveParameter]
+        $token,
+        $type = 'Bearer'
+    ) {
+        return $this->replaceHeaders(['Authorization' => trim($type.' '.$token)]);
+    }
+
+    /** @return $this */
+    public function withUserAgent($userAgent)
+    {
+        return $this->replaceHeaders(['User-Agent' => trim($userAgent)]);
+    }
+
+    /** @return $this */
     public function withCookies(array $cookies, string $domain)
     {
         $this->options['cookies'] = CookieJar::fromArray($cookies, $domain);
 
         return $this;
+    }
+
+    /** @return $this */
+    public function maxRedirects(int $max)
+    {
+        return $this->withOptions(['allow_redirects' => ['max' => $max]]);
     }
 
     /** @return $this */
@@ -240,7 +319,7 @@ class PendingRequest
     }
 
     /** @return $this */
-    public function timeout(int $seconds)
+    public function timeout($seconds)
     {
         $this->options['timeout'] = $seconds;
 
@@ -248,21 +327,25 @@ class PendingRequest
     }
 
     /** @return $this */
-    public function retry(int $times, int $sleep = 0)
+    public function connectTimeout($seconds)
     {
-        $this->tries = $times;
-        $this->retryDelay = $sleep;
+        $this->options['connect_timeout'] = $seconds;
 
         return $this;
     }
 
     /**
-     * @param  array<string, mixed>  $options
+     * @param  int|int[]  $times
+     * @param  int|Closure  $sleepMilliseconds
+     * @param  (callable(Throwable|null, static, string|null): bool)|null  $when
      * @return $this
      */
-    public function withOptions(array $options)
+    public function retry($times, $sleepMilliseconds = 0, $when = null, $throw = true)
     {
-        $this->options = $this->mergeOptions($options);
+        $this->tries = $times;
+        $this->retryDelay = $sleepMilliseconds;
+        $this->retryWhenCallback = $when;
+        $this->retryThrow = $throw;
 
         return $this;
     }
@@ -275,10 +358,27 @@ class PendingRequest
         return $this;
     }
 
-    /**
-     * @param  callable  $callback
-     * @return $this
-     */
+    /** @return $this */
+    public function withRequestMiddleware(callable $middleware)
+    {
+        return $this->withMiddleware(Middleware::mapRequest($middleware));
+    }
+
+    /** @return $this */
+    public function withResponseMiddleware(callable $middleware)
+    {
+        return $this->withMiddleware(Middleware::mapResponse($middleware));
+    }
+
+    /** @return $this */
+    public function withAttributes($attributes)
+    {
+        $this->attributes = array_merge_recursive($this->attributes, $attributes);
+
+        return $this;
+    }
+
+    /** @return $this */
     public function beforeSending($callback)
     {
         $this->beforeSendingCallbacks[] = $callback;
@@ -286,484 +386,390 @@ class PendingRequest
         return $this;
     }
 
-    /**
-     * @param  array<mixed>|string|null  $query
-     * @return Response
-     */
+    /** @return $this */
+    public function afterResponse(callable $callback)
+    {
+        $this->afterResponseCallbacks[] = $callback;
+
+        return $this;
+    }
+
+    /** @return $this */
+    public function throw($callback = null)
+    {
+        $this->throwCallback = $callback ?: static function () {};
+
+        return $this;
+    }
+
+    /** @return $this */
+    public function throwIf($condition)
+    {
+        if (is_callable($condition)) {
+            $this->throwIfCallback = $condition;
+        }
+
+        return $condition ? $this->throw(func_get_args()[1] ?? null) : $this;
+    }
+
+    /** @return $this */
+    public function throwUnless($condition)
+    {
+        return $this->throwIf(is_callable($condition) ? function ($response) use ($condition) {
+            return ! $condition($response);
+        } : ! $condition);
+    }
+
+    /** @return $this */
+    public function truncateExceptionsAt(int $length)
+    {
+        $this->truncateExceptionsAt = $length;
+
+        return $this;
+    }
+
+    /** @return $this */
+    public function dontTruncateExceptions()
+    {
+        $this->truncateExceptionsAt = false;
+
+        return $this;
+    }
+
+    /** @return mixed */
+    public function when($value = null, $callback = null, $default = null)
+    {
+        return $this->conditional(false, func_num_args(), $value, $callback, $default);
+    }
+
+    /** @return mixed */
+    public function unless($value = null, $callback = null, $default = null)
+    {
+        return $this->conditional(true, func_num_args(), $value, $callback, $default);
+    }
+
+    private function conditional($negate, $arguments, $value, $callback, $default)
+    {
+        $value = $value instanceof Closure ? $value($this) : $value;
+        $condition = (bool) $value !== $negate;
+        if ($arguments < 2) {
+            return new HigherOrderWhenProxy($this, $negate, $arguments === 0 ? null : $condition);
+        }
+
+        $action = $condition ? $callback : $default;
+
+        return $action === null ? $this : ($action($this, $value) ?? $this);
+    }
+
+    /** @return $this */
+    public function dump()
+    {
+        $values = func_get_args();
+
+        return $this->beforeSending(function (Request $request, array $options) use ($values) {
+            foreach (array_merge($values, [$request, $options]) as $value) {
+                if (function_exists('dump')) {
+                    dump($value);
+                } else {
+                    var_dump($value);
+                }
+            }
+        });
+    }
+
+    /** @return $this */
+    public function dd()
+    {
+        return $this->dump(...func_get_args())->beforeSending(static function () {
+            exit(1);
+        });
+    }
+
+    /** @return Response|PromiseInterface */
     public function get(string $url, $query = null)
     {
-        return $this->send('GET', $url, $query === null ? [] : ['query' => $query]);
+        return $this->send('GET', $url, func_num_args() === 1 ? [] : ['query' => $query]);
     }
 
-    /**
-     * @param  array<mixed>|string|null  $query
-     * @return Response
-     */
+    /** @return Response|PromiseInterface */
     public function head(string $url, $query = null)
     {
-        return $this->send('HEAD', $url, $query === null ? [] : ['query' => $query]);
+        return $this->send('HEAD', $url, func_num_args() === 1 ? [] : ['query' => $query]);
     }
 
     /**
-     * @param  array<mixed>  $data
-     * @return Response
+     * @param  array|Arrayable|JsonSerializable  $data
+     * @return Response|PromiseInterface
      */
-    public function post(string $url, array $data = [])
+    public function query(string $url, $data = [])
+    {
+        return $this->send('QUERY', $url, [$this->bodyFormat => $data]);
+    }
+
+    /**
+     * @param  array|Arrayable|JsonSerializable  $data
+     * @return Response|PromiseInterface
+     */
+    public function post(string $url, $data = [])
     {
         return $this->send('POST', $url, [$this->bodyFormat => $data]);
     }
 
     /**
-     * @param  string  $url
-     * @param  array<mixed>  $data
-     * @return Response
+     * @param  array|Arrayable|JsonSerializable  $data
+     * @return Response|PromiseInterface
      */
-    public function patch($url, $data = [])
+    public function patch(string $url, $data = [])
     {
         return $this->send('PATCH', $url, [$this->bodyFormat => $data]);
     }
 
     /**
-     * @param  string  $url
-     * @param  array<mixed>  $data
-     * @return Response
+     * @param  array|Arrayable|JsonSerializable  $data
+     * @return Response|PromiseInterface
      */
-    public function put($url, $data = [])
+    public function put(string $url, $data = [])
     {
         return $this->send('PUT', $url, [$this->bodyFormat => $data]);
     }
 
     /**
-     * @param  string  $url
-     * @param  array<mixed>  $data
-     * @return Response
+     * @param  array|Arrayable|JsonSerializable  $data
+     * @return Response|PromiseInterface
      */
-    public function delete($url, $data = [])
+    public function delete(string $url, $data = [])
     {
         return $this->send('DELETE', $url, empty($data) ? [] : [$this->bodyFormat => $data]);
     }
 
-    /**
-     * @param  array<string, mixed>  $options
-     * @return Response
-     */
+    /** @return $this */
+    public function async(bool $async = true)
+    {
+        $this->async = $async;
+
+        return $this;
+    }
+
+    /** @return PromiseInterface|null */
+    public function getPromise()
+    {
+        return $this->promise;
+    }
+
+    /** @return array<array-key, Response|Throwable> */
+    public function pool(callable $callback, $concurrency = 0)
+    {
+        $pool = new Pool($this->factory);
+        $callback($pool);
+
+        return $pool->wait($concurrency);
+    }
+
+    /** @return Batch */
+    public function batch(callable $callback)
+    {
+        $batch = new Batch($this->factory);
+        $callback($batch);
+
+        return $batch;
+    }
+
+    /** @return Response|LazyPromise */
     public function send(string $method, string $url, array $options = [])
     {
-        $url = ltrim(rtrim($this->baseUrl, '/').'/'.ltrim($url, '/'), '/');
-        $options = $this->mergeOptions($options);
+        if (strpos($url, 'http://') !== 0 && strpos($url, 'https://') !== 0) {
+            $url = ltrim(rtrim($this->baseUrl, '/').'/'.ltrim($url, '/'), '/');
+        }
+        $url = $this->expandUrlParameters($url);
+        $options = $this->parseHttpOptions($options);
+        $async = $this->async;
+        $retry = new Retry($this->tries, $this->retryDelay);
+        $streams = [];
+        $sink = null;
 
-        if ($this->bodyFormat === 'body' && ($this->pendingBody !== null || is_array($options['body'] ?? null))) {
-            $options['body'] = $this->pendingBody;
-        } elseif ($this->bodyFormat === 'multipart' && (isset($options['multipart']) || $this->pendingFiles)) {
-            $options['multipart'] = array_merge(
-                $this->parseMultipartBodyFormat($options['multipart'] ?? []), $this->pendingFiles
-            );
+        if ($retry->attempts() > 1) {
+            // Snapshot only replayable inputs, never credentials or other mutable request options.
+            $options = array_replace_recursive(array_intersect_key($this->options, ['body' => true, 'multipart' => true]), $options);
+            $streams = $this->prepareStreams($options);
+            $sink = $options['sink'] ?? $this->options['sink'] ?? null;
         }
 
-        $this->pendingBody = null;
-        $this->pendingFiles = [];
-        $options['laravel_data'] = $this->parseRequestData($method, $url, $options);
-        $onStats = $options['on_stats'] ?? null;
-        $options['on_stats'] = function (TransferStats $stats) use ($onStats) {
-            $this->transferStats = $stats;
-            if ($onStats !== null) {
-                $onStats($stats);
-            }
-        };
-
-        // Guzzle 8 accepts a handler only when constructing the client.
-        $handler = $options['handler'] ?? null;
-        unset($options['handler']);
-        $stack = null;
-        if ($handler !== null) {
-            // A nested redirect middleware would follow redirects outside our fake and recorder.
-            $stack = $this->configureStack(
-                $handler instanceof HandlerStack ? clone $handler : HandlerStack::create($handler)
-            );
+        // Freeze configuration before lazy dispatch. The factory, fake sequences and
+        // handler stay shared, but request/response state belongs to this send only.
+        $pending = $async ? clone $this : $this;
+        if ($async) {
+            $pending->asyncOwner = $this;
+            $pending->snapshotCookies($options['cookies'] ?? $this->options['cookies'] ?? null);
         }
 
-        $streams = $this->tries > 1 ? $this->prepareStreams($options) : [];
-        $sink = $this->tries > 1 ? ($options['sink'] ?? null) : null;
-        if ($sink !== null) {
-            // Let Guzzle use a separate temporary body per attempt. Only publish the final one.
-            unset($options['sink']);
-        }
-
-        $response = Retry::run($this->tries, function ($attempt) use ($method, $url, $options, $streams, $stack) {
+        $send = static function ($attempt, $delay = null) use ($pending, $method, $url, $options, $streams, $async, $sink) {
             if ($attempt > 1) {
                 foreach ($streams as $entry) {
                     $entry[0]->seek($entry[1]);
                 }
             }
+            if ($delay !== null) {
+                $options['delay'] = $delay;
+            }
 
-            $this->transferStats = null;
-            $this->cookies = null;
+            return $pending->sendRequest($method, $url, $options, $async, $sink !== null);
+        };
 
+        if ($async) {
+            return $this->promise = $pending->promise = new LazyPromise(function () use ($pending, $send, $method, $retry, $sink) {
+                $promise = new FluentPromise($pending->makePromise($send, $method, $retry, $sink));
+                if ($this->promise === $pending->promise) {
+                    $this->promise = $promise;
+                }
+
+                return $pending->promise = $promise;
+            });
+        }
+
+        return $this->sendSynchronously($send, $retry, $sink);
+    }
+
+    /** Only builder configuration can flow back from a callback, never an in-flight transfer. */
+    private function requestConfiguration(): array
+    {
+        $config = get_object_vars($this);
+        unset($config['asyncOwner'], $config['promise'], $config['request'], $config['transferStats'],
+            $config['cookies'], $config['cookieSnapshot']);
+
+        return $config;
+    }
+
+    /** Preserve callback identity until the builder is reconfigured or used for another send. */
+    private function withCallbackRequest(Closure $invoke)
+    {
+        $owner = $this->asyncOwner;
+        if ($owner === null || $owner->promise !== $this->promise || $owner->requestConfiguration() !== $this->requestConfiguration()) {
+            return $invoke($this);
+        }
+
+        $result = $invoke($owner);
+        if ($owner->promise === $this->promise) {
+            foreach ($owner->requestConfiguration() as $key => $value) {
+                if ($value !== $this->{$key}) {
+                    $this->{$key} = $value;
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    private function sendSynchronously(Closure $send, Retry $retry, $sink): Response
+    {
+        $shouldRetry = $response = null;
+        $attemptRequest = function ($attempt) use ($send, $retry, &$shouldRetry, &$response) {
+            $shouldRetry = $response = null;
             try {
-                $client = $stack === null ? $this->buildClient() : $this->createClient($stack);
-                $response = new Response($client->request($method, $url, $options));
+                $message = $send($attempt);
             } catch (TransferException $e) {
-                // Guzzle 8 also reports timeouts before response headers as NetworkException.
-                if ($e instanceof ConnectException || $e instanceof NetworkException) {
-                    throw new ConnectionException($e->getMessage(), 0, $e);
+                $failure = $this->transportFailure($e, false);
+                if ($failure instanceof RequestException) {
+                    $response = $failure->response;
                 }
 
-                throw $e;
+                throw $failure;
             }
 
-            $response->cookies = $this->cookies;
-            $response->transferStats = $this->transferStats;
-
-            return $attempt < $this->tries ? $response->throw() : $response;
-        }, $this->retryDelay);
-
-        if ($sink !== null) {
-            $this->writeSink($sink, $response->toPsrResponse()->getBody());
-        }
-
-        return $this->tries > 1 ? $response->throw() : $response;
-    }
-
-    /**
-     * Reuse wrappers so Guzzle cannot close a file between attempts. Cache pipes
-     * only as the transport reads them, never while preparing assertion data.
-     *
-     * @param  array<string, mixed>  $options
-     * @return array<int, array{StreamInterface, int}>
-     */
-    private function prepareStreams(array &$options): array
-    {
-        $streams = [];
-        $wrap = function ($contents) use (&$streams) {
-            if (! is_resource($contents) && ! $contents instanceof StreamInterface) {
-                return $contents;
+            $response = $this->receiveResponse($message);
+            if ($response->successful()) {
+                return $response;
             }
 
-            $stream = Utils::streamFor($contents);
-            if (! $stream->isSeekable()) {
-                $stream = new CachingStream($stream);
+            // Mark the decision as made before calling user code. If it throws, do not call it again.
+            $shouldRetry = false;
+            $shouldRetry = $this->retryWhenCallback === null || ($this->retryWhenCallback)(
+                $response->toException(), $this, $this->request === null ? null : $this->request->method()
+            );
+            if ($this->shouldThrow($response)) {
+                $response->throw($this->throwCallback);
             }
-            $streams[] = [$stream, $stream->tell()];
-
-            return $stream;
-        };
-
-        if (isset($options['body'])) {
-            $options['body'] = $wrap($options['body']);
-        }
-        foreach ($options['multipart'] ?? [] as $index => $part) {
-            $options['multipart'][$index]['contents'] = $wrap($part['contents']);
-        }
-
-        return $streams;
-    }
-
-    /**
-     * @param  array<mixed>  $data
-     * @return array<int, array<mixed>>
-     */
-    protected function parseMultipartBodyFormat(array $data)
-    {
-        $parts = [];
-        foreach ($data as $key => $value) {
-            $parts[] = is_array($value) ? $value : ['name' => $key, 'contents' => $value];
-        }
-
-        return $parts;
-    }
-
-    /**
-     * Build assertion data without consuming raw streams or decoding binary payloads.
-     *
-     * @param  string  $method
-     * @param  string  $url
-     * @param  array<string, mixed>  $options
-     * @return array<mixed>
-     */
-    protected function parseRequestData($method, $url, array $options)
-    {
-        if (isset($options['body'])) {
-            $body = $options['body'];
-            if (! is_string($body)) {
-                return [];
+            if (($attempt < $retry->attempts() && $shouldRetry) || ($retry->attempts() > 1 && $this->retryThrow)) {
+                $response->throw();
             }
-            $headers = array_change_key_case($options['headers'] ?? []);
-            $type = (array) ($headers['content-type'] ?? []);
-            $type = strtolower($type[0] ?? '');
-            if (strpos($type, 'json') !== false) {
-                $data = json_decode($body, true);
-
-                return is_array($data) ? $data : [];
-            }
-            if (strpos($type, 'application/x-www-form-urlencoded') === 0) {
-                parse_str($body, $data);
-
-                return $data;
-            }
-
-            return [];
-        }
-
-        foreach ([$this->bodyFormat, 'json', 'form_params', 'multipart'] as $format) {
-            if (isset($options[$format])) {
-                return is_array($options[$format]) ? $options[$format] : [];
-            }
-        }
-
-        $query = $options['query'] ?? null;
-        if ($query === null && in_array(strtoupper($method), ['GET', 'HEAD'], true)) {
-            $query = parse_url($url, PHP_URL_QUERY);
-        }
-        if (is_string($query)) {
-            parse_str($query, $data);
-
-            return $data;
-        }
-
-        return is_array($query) ? $query : [];
-    }
-
-    /** @return Client */
-    public function buildClient()
-    {
-        return $this->createClient($this->buildHandlerStack());
-    }
-
-    private function createClient(HandlerStack $stack): Client
-    {
-        return new Client(['handler' => $stack, 'cookies' => true]);
-    }
-
-    /** @return HandlerStack */
-    public function buildHandlerStack()
-    {
-        return $this->configureStack(HandlerStack::create());
-    }
-
-    private function configureStack(HandlerStack $stack): HandlerStack
-    {
-        $stack->push($this->buildBeforeSendingHandler());
-        $stack->push($this->buildRecorderHandler());
-        $stack->push($this->buildStubHandler());
-        foreach ($this->middleware as $middleware) {
-            $stack->push($middleware);
-        }
-
-        return $stack;
-    }
-
-    /** @return Closure */
-    public function buildBeforeSendingHandler()
-    {
-        return function ($handler) {
-            return function ($request, $options) use ($handler) {
-                // Guzzle reuses the original options when following a Location header.
-                if (! empty($options['__redirect_count'])
-                    && in_array($request->getMethod(), ['GET', 'HEAD'], true)
-                    && $request->getBody()->getSize() === 0) {
-                    parse_str($request->getUri()->getQuery(), $options['laravel_data']);
-                }
-
-                return $handler($this->runBeforeSendingCallbacks($request, $options), $options);
-            };
-        };
-    }
-
-    /** @return Closure */
-    public function buildRecorderHandler()
-    {
-        return function ($handler) {
-            return function ($request, $options) use ($handler) {
-                $promise = $handler($request, $options);
-                $factory = $this->factory;
-                if ($factory === null) {
-                    return $promise;
-                }
-
-                return $promise->then(function ($response) use ($factory, $request, $options) {
-                    $factory->recordRequestResponsePair(
-                        (new Request($request))->withData($options['laravel_data'] ?? []),
-                        new Response($response)
-                    );
-
-                    return $response;
-                });
-            };
-        };
-    }
-
-    /** @return Closure */
-    public function buildStubHandler()
-    {
-        return function ($handler) {
-            return function ($request, $options) use ($handler) {
-                $outgoing = (new Request($request))->withData($options['laravel_data'] ?? []);
-                foreach ($this->stubCallbacks as $callback) {
-                    $response = $callback($outgoing, $options);
-                    if ($response === null || $response === false) {
-                        continue;
-                    }
-
-                    if ($response instanceof Response) {
-                        $response = $response->toPsrResponse();
-                    }
-                    $promise = is_array($response) ? Factory::response($response) : Create::promiseFor($response);
-
-                    // Stop on the first match: evaluating later rules consumes their sequences.
-                    return isset($options['sink'])
-                        ? $promise->then($this->sinkStubHandler($options['sink']))
-                        : $promise;
-                }
-
-                return $handler($request, $options);
-            };
-        };
-    }
-
-    /**
-     * @param  string|resource|StreamInterface  $sink
-     * @return Closure
-     */
-    protected function sinkStubHandler($sink)
-    {
-        return function ($response) use ($sink) {
-            $this->writeSink($sink, $response->getBody());
 
             return $response;
         };
-    }
 
-    /**
-     * @param  string|resource|StreamInterface  $sink
-     * @return void
-     */
-    private function writeSink($sink, StreamInterface $body)
-    {
-        $target = Utils::streamFor(is_string($sink) ? Utils::tryFopen($sink, 'wb') : $sink);
         try {
-            if ($body->isSeekable()) {
-                $body->rewind();
-            }
-            Utils::copyToStream($body, $target);
-            if ($target->isSeekable()) {
-                $target->rewind();
-            }
-            if ($body->isSeekable()) {
-                $body->rewind();
-            }
-        } finally {
-            if (is_resource($sink)) {
-                // The caller owns the resource, not the temporary PSR-7 wrapper.
-                $target->detach();
-            }
-        }
-    }
-
-    /**
-     * @param  RequestInterface  $request
-     * @param  array<string, mixed>  $options
-     * @return RequestInterface
-     */
-    public function runBeforeSendingCallbacks($request, array $options)
-    {
-        $this->cookies = $options['cookies'] ?? null;
-        $outgoing = (new Request($request))->withData($options['laravel_data'] ?? []);
-        foreach ($this->beforeSendingCallbacks as $callback) {
-            $callback($outgoing, $options);
-        }
-
-        return $request;
-    }
-
-    /**
-     * @param  array<string, mixed>  ...$options
-     * @return array<string, mixed>
-     */
-    public function mergeOptions(...$options)
-    {
-        $merged = $this->options;
-        foreach ($options as $set) {
-            // Guzzle applies auth after headers, so remove credentials from previous calls.
-            if (is_array($set['auth'] ?? null) && isset($merged['headers'])) {
-                $merged['headers'] = array_diff_ukey($merged['headers'], ['Authorization' => null], 'strcasecmp');
-            }
-            if (is_array($set['headers'] ?? null) && isset(array_change_key_case($set['headers'])['authorization'])) {
-                unset($merged['auth']);
-            }
-
-            foreach ($set as $key => $value) {
-                if ($key === 'headers' && is_array($value)) {
-                    $value = $this->mergeHeaders($merged[$key] ?? [], $value);
-                } elseif (is_array($value) && is_array($merged[$key] ?? null)) {
-                    if (in_array($key, ['query', 'json', 'form_params'], true)) {
-                        // The verb helpers pass an empty array when no payload was supplied.
-                        $value = $value ? $this->mergeData($merged[$key], $value) : $merged[$key];
-                    } elseif (in_array($key, ['curl', 'allow_redirects'], true)) {
-                        $value = array_replace($merged[$key], $value);
-                    } elseif ($key === 'multipart') {
-                        $value = array_merge($merged[$key], $value);
-                    }
+            return $retry->run($attemptRequest, function ($error) use (&$shouldRetry) {
+                if ($error instanceof StrayRequestException) {
+                    return false;
                 }
-                $merged[$key] = $value;
+
+                return $shouldRetry ?? ($this->retryWhenCallback === null || ($this->retryWhenCallback)(
+                    $error, $this, $this->request === null ? null : $this->request->method()
+                ));
+            });
+        } finally {
+            if ($sink !== null && $response !== null) {
+                $this->writeSink($sink, $response->toPsrResponse()->getBody());
             }
         }
-
-        return $merged;
     }
 
-    /**
-     * @param  array<string, string|string[]>  $defaults
-     * @param  array<string, string|string[]>  $headers
-     * @return array<string, string|string[]>
-     */
-    private function mergeHeaders(array $defaults, array $headers): array
+    private function shouldThrow(Response $response): bool
     {
-        $byName = [];
-        foreach ([$defaults, $headers] as $set) {
-            foreach ($set as $name => $value) {
-                $byName[strtolower($name)] = [$name, $value];
+        return $this->throwCallback !== null && ($this->throwIfCallback === null || ($this->throwIfCallback)($response));
+    }
+
+    private function makePromise(Closure $send, $method, Retry $retry, $sink, $attempt = 1, $delay = null): PromiseInterface
+    {
+        try {
+            $promise = $send($attempt, $delay);
+        } catch (TransferException $e) {
+            $promise = Create::rejectionFor($e);
+        }
+
+        return $promise->then(function ($message) {
+            return $this->receiveResponse($message);
+        })->otherwise(function ($error) {
+            if ($error instanceof StrayRequestException) {
+                throw $error;
             }
-        }
 
-        return array_column($byName, 1, 0);
-    }
+            return $error instanceof TransferException ? $this->transportFailure($error, true) : Create::exceptionFor($error);
+        })->then(function ($result) use ($send, $method, $retry, $sink, $attempt) {
+            $success = $result instanceof Response && $result->successful();
+            if (! $success) {
+                try {
+                    $again = $this->retryWhenCallback === null || $this->withCallbackRequest(function ($pending) use ($result, $method) {
+                        $error = $result instanceof Response ? $result->toException() : $result;
 
-    /**
-     * @param  array<mixed>  $defaults
-     * @param  array<mixed>  $data
-     * @return array<mixed>
-     */
-    private function mergeData(array $defaults, array $data): array
-    {
-        // Lists are values, not maps: replacing a shorter list must not retain its old tail.
-        if (array_values($defaults) === $defaults || array_values($data) === $data) {
-            return $data;
-        }
+                        return ($this->retryWhenCallback)($error, $pending, $method);
+                    });
+                } catch (Exception $whenFailure) {
+                    $again = false;
+                }
+                if ($again && $attempt < $retry->attempts()) {
+                    // The predicate can change the exception summary on this response.
+                    $error = $result instanceof Response ? $result->toException() : $result;
 
-        foreach ($data as $key => $value) {
-            $defaults[$key] = is_array($value) && is_array($defaults[$key] ?? null)
-                ? $this->mergeData($defaults[$key], $value)
-                : $value;
-        }
-
-        return $defaults;
-    }
-
-    /**
-     * @param  callable|iterable<callable>  $callback
-     * @return $this
-     */
-    public function stub($callback)
-    {
-        $this->stubCallbacks = [];
-        if (is_callable($callback)) {
-            $this->stubCallbacks[] = $callback;
-        } else {
-            foreach ($callback as $stub) {
-                $this->stubCallbacks[] = $stub;
+                    return $this->makePromise($send, $method, $retry, $sink, $attempt + 1, $retry->delay($attempt, $error));
+                }
             }
-        }
 
-        return $this;
+            if ($sink !== null && $result instanceof Response) {
+                $this->writeSink($sink, $result->toPsrResponse()->getBody());
+            }
+            if (isset($whenFailure) || $success || ! $result instanceof Response) {
+                return $whenFailure ?? $result;
+            }
+
+            // A throwing condition rejects the chain; only throw() itself produces a value.
+            if ($this->shouldThrow($result)) {
+                try {
+                    $result->throw($this->throwCallback);
+                } catch (Exception $exception) {
+                    return $exception;
+                }
+            }
+
+            return $retry->attempts() > 1 && $this->retryThrow ? $result->toException() : $result;
+        });
     }
 }

@@ -2,19 +2,27 @@
 
 /*
  * This file is part of jiannei/laravel-http (MIT).
- * Adapted from Laravel v7.30.7 (c) Taylor Otwell. See LICENSE.
+ * Adapted from Laravel v13.50.0 (c) Taylor Otwell. See LICENSE.
  */
 
 namespace Jiannei\LaravelHttp\Client;
 
+use Closure;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Middleware;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Response as Psr7Response;
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
+use Illuminate\Support\Stringable;
+use InvalidArgumentException;
 use Jiannei\LaravelHttp\Support\Traits\Macroable;
+use JsonException;
 use LogicException;
 use PHPUnit\Framework\Assert;
+use Psr\Http\Message\StreamInterface;
 
 /** @mixin PendingRequest */
 class Factory
@@ -23,40 +31,192 @@ class Factory
         __call as macroCall;
     }
 
+    /** @var Dispatcher|null */
+    protected $dispatcher;
+
     /** @var callable[] */
-    protected $stubCallbacks;
+    protected $globalMiddleware = [];
+
+    /** @var Closure|array<string, mixed> */
+    protected $globalOptions = [];
+
+    /** @var callable[] */
+    protected $stubCallbacks = [];
 
     /** @var bool */
     protected $recording = false;
 
-    /** @var array<int, array{Request, Response}> */
+    /** @var array<int, array{Request, Response|null}> */
     protected $recorded = [];
 
     /** @var ResponseSequence[] */
     protected $responseSequences = [];
 
-    public function __construct()
+    /** @var bool */
+    protected $preventStrayRequests = false;
+
+    /** @var string[] */
+    protected $allowedStrayRequestUrls = [];
+
+    /** @param  Dispatcher|null  $dispatcher */
+    public function __construct($dispatcher = null)
     {
-        $this->stubCallbacks = [];
+        $this->dispatcher = $dispatcher;
     }
 
     /**
-     * @param  array<mixed>|string|null  $body
+     * @param  callable  $middleware
+     * @return $this
+     */
+    public function globalMiddleware($middleware)
+    {
+        $this->globalMiddleware[] = $middleware;
+
+        return $this;
+    }
+
+    /**
+     * @param  callable  $middleware
+     * @return $this
+     */
+    public function globalRequestMiddleware($middleware)
+    {
+        return $this->globalMiddleware(Middleware::mapRequest($middleware));
+    }
+
+    /**
+     * @param  callable  $middleware
+     * @return $this
+     */
+    public function globalResponseMiddleware($middleware)
+    {
+        return $this->globalMiddleware(Middleware::mapResponse($middleware));
+    }
+
+    /**
+     * @param  Closure|array<string, mixed>  $options
+     * @return $this
+     */
+    public function globalOptions($options)
+    {
+        $this->globalOptions = $options;
+
+        return $this;
+    }
+
+    /**
+     * @template T
+     *
+     * @param  Closure(): T  $callback
+     * @return T
+     */
+    public function withoutGlobalConfiguration(Closure $callback)
+    {
+        $middleware = $this->globalMiddleware;
+        $options = $this->globalOptions;
+        $this->globalMiddleware = [];
+        $this->globalOptions = [];
+
+        try {
+            return $callback();
+        } finally {
+            $this->globalMiddleware = $middleware;
+            $this->globalOptions = $options;
+        }
+    }
+
+    /**
+     * @param  StreamInterface|array<mixed>|string|resource|null  $body
      * @param  int  $status
-     * @param  array<string, string|string[]>  $headers
+     * @param  array<string, mixed>  $headers
      * @return PromiseInterface
      */
     public static function response($body = null, $status = 200, $headers = [])
     {
+        return Create::promiseFor(static::psr7Response($body, $status, $headers));
+    }
+
+    /**
+     * @param  StreamInterface|array<mixed>|string|resource|null  $body
+     * @param  int  $status
+     * @param  array<string, mixed>  $headers
+     * @return Psr7Response
+     */
+    public static function psr7Response($body = null, $status = 200, $headers = [])
+    {
         if (is_array($body)) {
-            $body = json_encode($body);
-            if ($body === false) {
-                throw new \InvalidArgumentException(json_last_error_msg());
+            try {
+                $body = json_encode($body, PHP_VERSION_ID >= 70300 ? JSON_THROW_ON_ERROR : 0);
+            } catch (JsonException $e) {
+                throw new InvalidArgumentException('HTTP fake response body could not be JSON encoded.', 0, $e);
             }
+
+            if ($body === false) {
+                throw new InvalidArgumentException('HTTP fake response body could not be JSON encoded.');
+            }
+
             $headers['Content-Type'] = 'application/json';
         }
 
-        return Create::promiseFor(new Psr7Response($status, $headers, $body));
+        if ($body !== null && ! is_string($body) && ! $body instanceof StreamInterface
+            && (! is_resource($body) || get_resource_type($body) !== 'stream')) {
+            throw new InvalidArgumentException('HTTP fake response body must be a string, array, stream resource, Psr\Http\Message\StreamInterface, or null.');
+        }
+
+        return new Psr7Response($status, static::normalizeResponseHeaders($headers), $body);
+    }
+
+    /**
+     * @param  array<string, mixed>  $headers
+     * @return array<string, string[]>
+     */
+    protected static function normalizeResponseHeaders(array $headers): array
+    {
+        foreach ($headers as $name => $value) {
+            $values = is_array($value) ? $value : [$value];
+            $headers[$name] = [];
+
+            foreach ($values ?: [''] as $item) {
+                if (is_float($item) && ! is_finite($item)) {
+                    // Avoid non-finite float conversion warnings on PHP 8.5+.
+                    $headers[$name][] = is_nan($item) ? 'NAN' : ($item > 0 ? 'INF' : '-INF');
+                } elseif ($item === null || is_scalar($item) || $item instanceof Stringable) {
+                    $headers[$name][] = (string) $item;
+                } else {
+                    throw new InvalidArgumentException('HTTP fake response header values must be scalar, null, Laravel Stringable, or arrays of scalar, null, or Laravel Stringable values.');
+                }
+            }
+        }
+
+        return $headers;
+    }
+
+    /**
+     * @param  StreamInterface|array<mixed>|string|resource|null  $body
+     * @param  int  $status
+     * @param  array<string, mixed>  $headers
+     * @return RequestException
+     */
+    public static function failedRequest($body = null, $status = 200, $headers = [])
+    {
+        return new RequestException(new Response(static::psr7Response($body, $status, $headers)));
+    }
+
+    /**
+     * @param  string|null  $message
+     * @return Closure(Request): PromiseInterface
+     */
+    public static function failedConnection($message = null)
+    {
+        return static function (Request $request) use ($message) {
+            $psrRequest = $request->toPsrRequest();
+            $uri = $psrRequest->getUri();
+
+            return Create::rejectionFor(new ConnectException(
+                $message ?? "cURL error 6: Could not resolve host: {$uri->getHost()} (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for {$uri}.",
+                $psrRequest
+            ));
+        };
     }
 
     /**
@@ -75,18 +235,26 @@ class Factory
     public function fake($callback = null)
     {
         $this->record();
+        $this->recorded = [];
 
         if (is_array($callback) && ! is_callable($callback)) {
             foreach ($callback as $url => $response) {
                 $this->stubUrl((string) $url, $response);
             }
-        } elseif (is_callable($callback)) {
-            $this->stubCallbacks[] = $callback;
-        } else {
-            $this->stubCallbacks[] = function () use ($callback) {
-                return $callback ?? static::response();
-            };
+
+            return $this;
         }
+
+        $this->stubCallbacks[] = static function (Request $request, array $options) use ($callback) {
+            $response = is_callable($callback) ? $callback($request, $options) : ($callback ?? static::response());
+
+            // Resolve nested fakes, but keep callable-looking strings and arrays as response data.
+            while (is_object($response) && is_callable($response) && ! $response instanceof PromiseInterface) {
+                $response = $response($request, $options);
+            }
+
+            return $response;
+        };
 
         return $this;
     }
@@ -105,24 +273,66 @@ class Factory
 
     /**
      * @param  string  $url
-     * @param  mixed  $callback
+     * @param  Response|\Psr\Http\Message\ResponseInterface|PromiseInterface|callable|int|string|array<mixed>|null|false  $callback
      * @return $this
      */
     public function stubUrl($url, $callback)
     {
         $pattern = '*'.ltrim($url, '*');
 
-        return $this->fake(function (Request $request, array $options) use ($pattern, $callback) {
+        return $this->fake(static function (Request $request) use ($pattern, $callback) {
             if (! Str::is($pattern, $request->url())) {
                 return null;
             }
 
-            return is_callable($callback) ? $callback($request, $options) : $callback;
+            if (is_int($callback)) {
+                if ($callback < 100 || $callback > 599) {
+                    throw new InvalidArgumentException('HTTP status code must be between 100 and 599.');
+                }
+
+                return static::response(null, $callback);
+            }
+
+            // An explicit empty array is a JSON response, not a reason to fall through to the network.
+            return is_string($callback) || $callback === [] ? static::response($callback) : $callback;
         });
     }
 
+    /**
+     * @param  bool  $prevent
+     * @return $this
+     */
+    public function preventStrayRequests($prevent = true)
+    {
+        $this->preventStrayRequests = $prevent;
+
+        return $this;
+    }
+
+    /** @return bool */
+    public function preventingStrayRequests()
+    {
+        return $this->preventStrayRequests;
+    }
+
+    /**
+     * @param  string[]|null  $only
+     * @return $this
+     */
+    public function allowStrayRequests($only = null)
+    {
+        if ($only === null) {
+            $this->preventStrayRequests(false);
+            $this->allowedStrayRequestUrls = [];
+        } else {
+            $this->allowedStrayRequestUrls = array_values($only);
+        }
+
+        return $this;
+    }
+
     /** @return $this */
-    protected function record()
+    public function record()
     {
         $this->recording = true;
 
@@ -131,7 +341,7 @@ class Factory
 
     /**
      * @param  Request  $request
-     * @param  Response  $response
+     * @param  Response|null  $response
      * @return void
      */
     public function recordRequestResponsePair($request, $response)
@@ -165,6 +375,23 @@ class Factory
     {
         $assert = $this->assertions();
         $assert::assertTrue($this->recorded($callback)->count() > 0, 'An expected request was not recorded.');
+    }
+
+    /**
+     * @param  list<string|callable>  $callbacks
+     * @return void
+     */
+    public function assertSentInOrder($callbacks)
+    {
+        $this->assertSentCount(count($callbacks));
+        $assert = $this->assertions();
+
+        foreach ($callbacks as $index => $callback) {
+            list($request, $response) = $this->recorded[$index];
+            $matches = is_callable($callback) ? $callback($request, $response) : $request->url() === $callback;
+
+            $assert::assertTrue($matches, 'An expected request (#'.($index + 1).') was not recorded.');
+        }
     }
 
     /**
@@ -205,7 +432,7 @@ class Factory
 
     /**
      * @param  callable|null  $callback
-     * @return Collection<int, array{Request, Response}>
+     * @return Collection<int, array{Request, Response|null}>
      */
     public function recorded($callback = null)
     {
@@ -220,6 +447,36 @@ class Factory
         });
     }
 
+    /** @return PendingRequest */
+    public function createPendingRequest()
+    {
+        return $this->newPendingRequest()
+            ->stub($this->stubCallbacks)
+            ->preventStrayRequests($this->preventStrayRequests)
+            ->allowStrayRequests($this->allowedStrayRequestUrls);
+    }
+
+    /** @return PendingRequest */
+    protected function newPendingRequest()
+    {
+        $options = $this->globalOptions;
+
+        return (new PendingRequest($this, $this->globalMiddleware))
+            ->withOptions($options instanceof Closure ? $options() : $options);
+    }
+
+    /** @return Dispatcher|null */
+    public function getDispatcher()
+    {
+        return $this->dispatcher;
+    }
+
+    /** @return callable[] */
+    public function getGlobalMiddleware()
+    {
+        return $this->globalMiddleware;
+    }
+
     /**
      * @param  string  $method
      * @param  array<array-key, mixed>  $parameters
@@ -231,8 +488,6 @@ class Factory
             return $this->macroCall($method, $parameters);
         }
 
-        $request = (new PendingRequest($this))->stub($this->stubCallbacks);
-
-        return $request->{$method}(...$parameters);
+        return $this->createPendingRequest()->{$method}(...$parameters);
     }
 }

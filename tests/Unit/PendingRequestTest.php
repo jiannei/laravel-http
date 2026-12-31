@@ -19,7 +19,7 @@ use Jiannei\LaravelHttp\Client\RequestException;
 use Jiannei\LaravelHttp\Client\Response;
 use LogicException;
 
-it('overrides scalar options and replaces headers case-insensitively', function () {
+it('overrides scalar options, merges header lists by index and removes stale credentials', function () {
     $options = (new PendingRequest)->timeout(2)->withToken('old')
         ->withHeaders(['X-List' => ['one', 'two'], 'X-Keep' => 'yes'])
         ->withOptions(['timeout' => 5, 'verify' => false, 'http_errors' => false])
@@ -36,7 +36,7 @@ it('overrides scalar options and replaces headers case-insensitively', function 
         ->and($options['auth'])->toBe(['new', 'secret'])
         ->and($options['headers'])->toHaveCount(3)
         ->and($options['headers']['authorization'])->toBe('Bearer new')
-        ->and($options['headers']['X-List'])->toBe(['three'])
+        ->and($options['headers']['X-List'])->toBe(['three', 'two'])
         ->and($options['headers']['X-Keep'])->toBe('yes');
 });
 
@@ -80,10 +80,10 @@ it('treats header names case-insensitively within a single call', function () {
         ->and($request->header('X-List'))->toBe(['one', 'two']);
 });
 
-it('merges nested maps but replaces lists without leaving old entries', function () {
+it('merges nested maps and replaces list entries by index, retaining unspecified entries', function () {
     $defaults = ['meta' => ['tenant' => 42, 'region' => 'us', 'ids' => [1, 2], 'tags' => ['old']]];
     $data = ['meta' => ['region' => 'eu', 'ids' => [3], 'tags' => []]];
-    $expected = ['meta' => ['tenant' => 42, 'region' => 'eu', 'ids' => [3], 'tags' => []]];
+    $expected = ['meta' => ['tenant' => 42, 'region' => 'eu', 'ids' => [3, 2], 'tags' => ['old']]];
 
     $this->factory->fake();
     $this->factory->withOptions(['json' => $defaults])->post('https://api.test/json', $data);
@@ -151,18 +151,25 @@ it('treats timeouts before receiving response headers as connection failures', f
         ->toThrow(fn (ConnectionException $exception) => expect($exception->getPrevious())->toBe($error));
 })->skip(! class_exists(NetworkTimeoutException::class), 'Guzzle 8 distinguishes network and connection timeouts.');
 
-it('stops at the first matching fake without consuming the fallback sequence', function () {
+it('returns the first matching fake but consumes overlapping sequences', function () {
     $fallback = $this->factory->sequence()->pushStatus(418);
-    $this->factory->fake(['api.test/users' => [], '*' => $fallback]);
+    $this->factory->preventStrayRequests()->fake(['api.test/users' => Factory::response('specific'), '*' => $fallback]);
 
-    expect($this->factory->get('https://api.test/users')->json())->toBe([])
-        ->and($fallback->isEmpty())->toBeFalse()
-        ->and($this->factory->get('https://api.test/other')->status())->toBe(418);
+    expect($this->factory->get('https://api.test/users')->body())->toBe('specific');
     $this->factory->assertSequencesAreEmpty();
 });
 
+it('never sends an explicit empty-array URL fake to the supplied transport', function () {
+    $handler = new MockHandler([new PsrResponse(500)]);
+    $response = $this->factory->fake(['api.test/users' => []])->withOptions(['handler' => $handler])
+        ->get('https://api.test/users');
+
+    expect($response->json())->toBe([])->and($handler)->toHaveCount(1);
+});
+
 it('records unmatched fakes sent through the configured transport and middleware', function () {
-    $this->factory->fake(['other.test/*' => Factory::response('stub')]);
+    $this->factory->allowStrayRequests(['https://api.test/v1/users'])
+        ->fake(['other.test/*' => Factory::response('stub')]);
     $handler = new MockHandler([new PsrResponse(202, ['X-Trace' => 'a'], 'transport')]);
     $stats = null;
     $response = $this->factory->baseUrl('https://api.test/v1/')->withOptions([
@@ -178,6 +185,7 @@ it('records unmatched fakes sent through the configured transport and middleware
         ->and($response->header('x-trace'))->toBe('a')
         ->and($response->transferStats)->toBe($stats)
         ->and((string) $response->effectiveUri())->toBe('https://api.test/v1/users')
+        ->and($handler)->toHaveCount(0)
         ->and($handler->getLastRequest()->getHeaderLine('X-Transport'))->toBe('yes')
         ->and((string) $handler->getLastRequest()->getBody())->toBe('{"active":false}');
     $this->factory->assertSent(fn (Request $request, Response $response) => $request->method() === 'PATCH'
@@ -190,7 +198,8 @@ it('fakes and records redirects without modifying the supplied handler stack', f
         new PsrResponse(200, [], 'transport'),
     ]);
     $stack = HandlerStack::create($handler);
-    $this->factory->fake(['api.test/next*' => Factory::response('fake')]);
+    $this->factory->allowStrayRequests(['https://api.test/start?page=1'])
+        ->fake(['api.test/next*' => Factory::response('fake')]);
     $seen = [];
     $response = $this->factory->withOptions(['handler' => $stack])
         ->beforeSending(function (Request $request) use (&$seen) {
@@ -204,7 +213,7 @@ it('fakes and records redirects without modifying the supplied handler stack', f
     $this->factory->assertSentCount(2);
 
     $other = (new PendingRequest)->withOptions(['handler' => $stack])->get('https://api.test/next');
-    expect($other->body())->toBe('transport');
+    expect($other->body())->toBe('transport')->and($handler)->toHaveCount(0);
     $this->factory->assertSentCount(2);
 });
 

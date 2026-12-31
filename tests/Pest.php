@@ -4,7 +4,7 @@ use Jiannei\LaravelHttp\Client\Factory;
 use Symfony\Component\Process\Process;
 
 uses()->beforeEach(function () {
-    $this->factory = new Factory;
+    $this->factory = (new Factory)->preventStrayRequests();
 })->in('Unit');
 
 // The consumer can run an older PHP and must never inherit Pest's autoloader.

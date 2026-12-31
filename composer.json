@@ -1,6 +1,6 @@
 {
     "name": "jiannei/laravel-http",
-    "description": "Laravel 7 HTTP client for Laravel 5 and later.",
+    "description": "Modern Laravel HTTP client APIs for Laravel 5 through 13.",
     "license": "MIT",
     "authors": [
         {
@@ -21,6 +21,8 @@
         "symfony/process": "^5.4 || ^6.0 || ^7.0 || ^8.0"
     },
     "suggest": {
+        "guzzlehttp/uri-template": "Enables RFC 6570 expansion for withUrlParameters() (requires ^2.0 installed with Composer 2).",
+        "league/uri": "Enables Request::uri() when the host provides Illuminate Support Uri.",
         "phpunit/phpunit": "Required for Http::assertSent() and other request assertions."
     },
     "autoload": {

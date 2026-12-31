@@ -2,17 +2,21 @@
 
 /*
  * This file is part of jiannei/laravel-http (MIT).
- * Adapted from Laravel v7.30.7 (c) Taylor Otwell. See LICENSE.
+ * Adapted from Laravel v13.50.0 (c) Taylor Otwell. See LICENSE.
  */
 
 namespace Jiannei\LaravelHttp\Client;
 
 use Closure;
 use GuzzleHttp\Promise\PromiseInterface;
+use Jiannei\LaravelHttp\Support\Traits\Macroable;
 use OutOfBoundsException;
+use Psr\Http\Message\StreamInterface;
 
 class ResponseSequence
 {
+    use Macroable;
+
     /**
      * The responses in the sequence.
      *
@@ -45,11 +49,11 @@ class ResponseSequence
     /**
      * Push a response to the sequence.
      *
-     * @param  string|array<mixed>  $body
+     * @param  StreamInterface|array<mixed>|string|resource|null  $body
      * @param  array<string, string|string[]>  $headers
      * @return $this
      */
-    public function push($body = '', int $status = 200, array $headers = [])
+    public function push($body = null, int $status = 200, array $headers = [])
     {
         return $this->pushResponse(Factory::response($body, $status, $headers));
     }
@@ -79,6 +83,15 @@ class ResponseSequence
         }
 
         return $this->push($body, $status, $headers);
+    }
+
+    /**
+     * @param  string|null  $message
+     * @return $this
+     */
+    public function pushFailedConnection($message = null)
+    {
+        return $this->pushResponse(Factory::failedConnection($message));
     }
 
     /**
@@ -131,14 +144,17 @@ class ResponseSequence
     /**
      * Get the next response in the sequence.
      *
+     * @param  Request  $request
      * @return mixed
      *
      * @throws OutOfBoundsException
      */
-    public function __invoke()
+    public function __invoke($request)
     {
         if (! $this->isEmpty()) {
-            return array_shift($this->responses);
+            $response = array_shift($this->responses);
+
+            return $response instanceof Closure ? $response($request) : $response;
         }
 
         if ($this->failWhenEmpty) {

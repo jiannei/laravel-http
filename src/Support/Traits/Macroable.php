@@ -2,7 +2,7 @@
 
 /*
  * This file is part of jiannei/laravel-http (MIT).
- * Adapted from Laravel v7.30.7 (c) Taylor Otwell. See LICENSE.
+ * Adapted from Laravel v13.50.0 (c) Taylor Otwell. See LICENSE.
  */
 
 namespace Jiannei\LaravelHttp\Support\Traits;
@@ -59,6 +59,12 @@ trait Macroable
         return isset(static::$macros[$name]);
     }
 
+    /** @return void */
+    public static function flushMacros()
+    {
+        static::$macros = [];
+    }
+
     /**
      * @param  string  $method
      * @param  array<array-key, mixed>  $parameters
@@ -92,9 +98,11 @@ trait Macroable
 
         $macro = static::$macros[$method];
         if ($macro instanceof Closure) {
-            // PHP 7 cannot inspect a closure's static flag. Binding an instance to
-            // a static closure warns and returns null, so keep the original callable.
-            $macro = @$macro->bindTo($instance, static::class) ?? $macro;
+            // PHP 7 cannot inspect a closure's static flag. A static closure can
+            // still use the class scope even though it cannot bind an instance.
+            $macro = @$macro->bindTo($instance, static::class)
+                ?? @$macro->bindTo(null, static::class)
+                ?? $macro;
         }
 
         return $macro(...$parameters);

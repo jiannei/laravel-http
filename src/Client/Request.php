@@ -2,18 +2,23 @@
 
 /*
  * This file is part of jiannei/laravel-http (MIT).
- * Adapted from Laravel v7.30.7 (c) Taylor Otwell. See LICENSE.
+ * Adapted from Laravel v13.50.0 (c) Taylor Otwell. See LICENSE.
  */
 
 namespace Jiannei\LaravelHttp\Client;
 
 use ArrayAccess;
+use Illuminate\Support\Uri;
+use Jiannei\LaravelHttp\Support\Traits\Macroable;
+use League\Uri\Uri as LeagueUri;
 use LogicException;
 use Psr\Http\Message\RequestInterface;
 
 /** @implements ArrayAccess<array-key, mixed> */
 class Request implements ArrayAccess
 {
+    use Macroable;
+
     /**
      * The underlying PSR request.
      *
@@ -24,9 +29,12 @@ class Request implements ArrayAccess
     /**
      * The decoded payload for the request.
      *
-     * @var array<mixed>|null
+     * @var array<mixed>|bool|float|int|string|null
      */
     protected $data;
+
+    /** @var array<array-key, mixed> */
+    protected $attributes = [];
 
     /**
      * Create a new request instance.
@@ -57,6 +65,20 @@ class Request implements ArrayAccess
     public function url()
     {
         return (string) $this->request->getUri();
+    }
+
+    /**
+     * @return Uri
+     *
+     * @throws LogicException
+     */
+    public function uri()
+    {
+        if (! method_exists(Uri::class, 'of') || ! class_exists(LeagueUri::class)) {
+            throw new LogicException('Request::uri() requires Illuminate\Support\Uri and league/uri. Use url() instead.');
+        }
+
+        return Uri::of($this->url());
     }
 
     /**
@@ -159,7 +181,7 @@ class Request implements ArrayAccess
     /**
      * Get the request's data (form parameters or JSON).
      *
-     * @return array<mixed>
+     * @return array<mixed>|bool|float|int|string
      */
     public function data()
     {
@@ -180,7 +202,7 @@ class Request implements ArrayAccess
     protected function parameters()
     {
         if ($this->data === null) {
-            parse_str($this->body(), $parameters);
+            parse_str($this->bodyForData(), $parameters);
 
             $this->data = $parameters;
         }
@@ -191,16 +213,31 @@ class Request implements ArrayAccess
     /**
      * Get the JSON decoded body of the request.
      *
-     * @return array<mixed>
+     * @return array<mixed>|bool|float|int|string
      */
     protected function json()
     {
         if ($this->data === null) {
-            $decoded = json_decode($this->body(), true);
-            $this->data = is_array($decoded) ? $decoded : [];
+            $this->data = json_decode($this->bodyForData(), true) ?? [];
         }
 
         return $this->data;
+    }
+
+    private function bodyForData(): string
+    {
+        // A beforeSending assertion must not consume the upload or change its starting offset.
+        $body = $this->request->getBody();
+        if (! $body->isSeekable() || ! $body->isReadable()) {
+            return '';
+        }
+
+        $position = $body->tell();
+        try {
+            return $this->body();
+        } finally {
+            $body->seek($position);
+        }
     }
 
     /**
@@ -241,7 +278,24 @@ class Request implements ArrayAccess
      */
     public function withData(array $data)
     {
-        $this->data = $data;
+        $this->data = $data ?: null;
+
+        return $this;
+    }
+
+    /** @return array<array-key, mixed> */
+    public function attributes()
+    {
+        return $this->attributes;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $attributes
+     * @return $this
+     */
+    public function setRequestAttributes($attributes)
+    {
+        $this->attributes = $attributes;
 
         return $this;
     }
