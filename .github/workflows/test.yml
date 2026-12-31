@@ -1,14 +1,24 @@
 name: Test
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   client:
     name: PHP ${{ matrix.php }} / Illuminate ${{ matrix.illuminate }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -17,9 +27,14 @@ jobs:
           - { php: '7.4', illuminate: '5.4.*' }
           - { php: '8.3', illuminate: '^12.0' }
           - { php: '8.4', illuminate: '^13.0' }
+          - { php: '8.5', illuminate: '^13.0' }
+          - { php: '8.6', illuminate: '^13.0' }
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: ${{ matrix.php }}
           extensions: curl, dom, mbstring, xml, xmlwriter
@@ -51,9 +66,27 @@ jobs:
           PEST_FILE: tests/Feature/TransportTest.php
         run: *loopback-pest
 
+  lowest:
+    name: Lowest stable dependencies / PHP 7.4
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: '7.4'
+          extensions: curl, dom, mbstring, xml, xmlwriter
+          coverage: none
+          tools: composer:v2
+      - run: composer update --prefer-lowest --prefer-stable --prefer-dist --no-interaction --no-progress
+      - run: composer audit --locked --no-dev
+      - name: Test the client with Pest
+        run: *loopback-pest
+
   framework:
     name: Laravel ${{ matrix.laravel }} / PHP ${{ matrix.php }} / Guzzle ${{ matrix.guzzle }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -69,11 +102,18 @@ jobs:
           - { php: '7.4', laravel: '6', guzzle: '^7.5', composer: '2.2' }
           - { php: '7.4', laravel: '7', guzzle: '^6.5.8', composer: '2.2' }
           - { php: '7.4', laravel: '7', guzzle: '^7.5', composer: '2.2' }
+          # EOL framework fixtures stay on the legacy Composer lane, isolated from modern installs.
+          - { php: '8.0', laravel: '8', guzzle: '^7.5', composer: '2.2' }
+          - { php: '8.1', laravel: '9', guzzle: '^7.5', composer: '2.2' }
+          - { php: '8.2', laravel: '10', guzzle: '^7.5', composer: '2.2' }
+          - { php: '8.3', laravel: '11', guzzle: '^7.5', composer: '2.2' }
+          - { php: '8.4', laravel: '12', guzzle: '^7.5', composer: 'v2' }
           - { php: '8.4', laravel: '13', guzzle: '^7.5', composer: 'v2' }
           - { php: '8.4', laravel: '13', guzzle: '^8.0', composer: 'v2' }
+          - { php: '8.6', laravel: '13', guzzle: '^8.0', composer: 'v2' }
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - *checkout
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: ${{ matrix.php }}
           extensions: curl, dom, mbstring, xml, xmlwriter
@@ -91,7 +131,7 @@ jobs:
           composer --working-dir=http-consumer update --no-dev --no-scripts --no-plugins --prefer-dist --no-interaction --no-progress
       - name: Set up a separate PHP for Pest on PHP 7.0 and 7.1
         if: matrix.php == '7.0' || matrix.php == '7.1'
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: '7.4'
           extensions: curl, dom, mbstring, xml, xmlwriter
@@ -114,6 +154,7 @@ jobs:
   parity:
     name: Native parity / Laravel 13.50.0 / PHP 8.4 / Guzzle ${{ matrix.guzzle }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -121,8 +162,8 @@ jobs:
           - { guzzle: '^7.8.2', promises: '^2.0', psr7: '^2.9' }
           - { guzzle: '^8.0', promises: '^3.0', psr7: '^3.0' }
     steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - *checkout
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: '8.4'
           extensions: curl, dom, mbstring, xml, xmlwriter
