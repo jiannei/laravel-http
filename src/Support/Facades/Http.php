@@ -229,7 +229,7 @@ class Http extends IlluminateFacade
         $accessor = static::getFacadeAccessor();
 
         // Replacing or forgetting a singleton does not invalidate the facade's cached root.
-        if ($app instanceof Container && $app->isShared($app->getAlias($accessor))) {
+        if ($app instanceof Container && $app->isShared(static::resolveBinding($app, $accessor))) {
             static::clearResolvedInstance($accessor);
         }
 
@@ -245,12 +245,24 @@ class Http extends IlluminateFacade
         $app = static::$app;
         if ($app instanceof Container) {
             // Registering an instance under the alias itself would detach it from the host binding.
-            $binding = $app->getAlias(static::getFacadeAccessor());
+            $binding = static::resolveBinding($app, static::getFacadeAccessor());
             if (! $app->isShared($binding)) {
                 $app->instance($binding, $factory);
             }
         }
 
         return $factory;
+    }
+
+    private static function resolveBinding(Container $app, string $accessor): string
+    {
+        if (! $app->isAlias($accessor)) {
+            return $accessor;
+        }
+
+        // Illuminate 5.0 keeps getAlias() protected, so resolve aliases in the container's scope.
+        return (function () use ($accessor) {
+            return $this->getAlias($accessor);
+        })->call($app);
     }
 }
